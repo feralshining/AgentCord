@@ -1,0 +1,43 @@
+{
+  "name": "agent-cord",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Lightweight Discord-style real-time multi-model MCP hub orchestrating Codex, Gemini, and Claude across local and remote machines (macOS, Windows, Linux) with zero UI framework bloat.",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "multi-model",
+    "codex",
+    "gemini",
+    "claude",
+    "orchestrator",
+    "sqlite",
+    "websocket"
+  ],
+  "bin": {
+    "agent-cord": "./src/hub-ctl.mjs",
+    "agent-cord-mcp": "./src/mcp-stdio.mjs"
+  },
+  "scripts": {
+    "hub": "node src/hub.mjs",
+    "demo": "node scripts/demo.mjs",
+    "mcp:config": "node scripts/mcp-config.mjs",
+    "start": "node src/hub-ctl.mjs start",
+    "stop": "node src/hub-ctl.mjs stop",
+    "restart": "node src/hub-ctl.mjs restart",
+    "status": "node src/hub-ctl.mjs status",
+    "mcp:claude": "node src/mcp-stdio.mjs --client=claude",
+    "mcp:anti": "node src/mcp-stdio.mjs --client=antigravity",
+    "remote-node": "node remote/remote-node.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "ws": "^8.18.0"
+  }
+}
