@@ -1,0 +1,1330 @@
+#!/usr/bin/env node
+/**
+ * AgentCord Remote Node Bridge (Zero-dependency, Windows & Linux)
+ *
+ * Bridges a persistent local `codex app-server --listen stdio://` over
+ * an authenticated WebSocket endpoint (`ws://<bind>:<port>/ws`) + `/health`.
+ *
+ * Usage:
+ *   AGENT_CORD_TOKEN=<token> AGENT_CORD_BIND=0.0.0.0 AGENT_CORD_PORT=4871 node remote-node.mjs
+ */
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { arch, homedir, hostname, platform } from 'node:os';
+import { basename, extname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const BIND = process.env.AGENT_CORD_BIND || '0.0.0.0';
+const PORT = Number(process.env.AGENT_CORD_PORT || 4871);
+const TOKEN = (process.env.AGENT_CORD_TOKEN || '').trim();
+const DEFAULT_CWD = process.env.AGENT_CORD_CWD || homedir();
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+if (!TOKEN) {
+  console.error('[agent-cord-node] ERROR: AGENT_CORD_TOKEN environment variable is required.');
+  process.exit(1);
+}
+
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ba.length !== bb.length) return false;
+  return timingSafeEqual(ba, bb);
+}
+
+function checkAuth(req, url) {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ') && safeEqual(header.slice(7).trim(), TOKEN)) return true;
+  const q = url.searchParams.get('token');
+  if (q && safeEqual(q, TOKEN)) return true;
+  return false;
+}
+
+function parseVersionTuple(v) {
+  return String(v || '')
+    .split(/[^0-9]+/)
+    .filter(Boolean)
+    .slice(0, 4)
+    .map((n) => Number(n) || 0);
+}
+
+function compareVersionDesc(a, b) {
+  const va = parseVersionTuple(a);
+  const vb = parseVersionTuple(b);
+  const len = Math.max(va.length, vb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (vb[i] || 0) - (va[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function detectWindowsAppxCodexBin() {
+  // 1. PowerShell Get-AppxPackage works even when C:\Program Files\WindowsApps denies directory listing
+  try {
+    const psScript = [
+      "$pkgs = @(Get-AppxPackage | Where-Object { $_.Name -like '*Codex*' -or $_.PackageFamilyName -like '*Codex*' })",
+      '$hits = @(foreach ($p in $pkgs) {',
+      '  if (-not $p.InstallLocation -or -not (Test-Path -LiteralPath $p.InstallLocation -PathType Container)) { continue }',
+      "  $direct = Join-Path $p.InstallLocation 'app\\resources\\codex.exe'",
+      '  $ver = try { [version]$p.Version } catch { [version]"0.0.0.0" }',
+      '  if (Test-Path -LiteralPath $direct -PathType Leaf) {',
+      "    [pscustomobject]@{ Path=$direct; Preferred=$true; Primary=($p.Name -like '*PrimaryRuntime*'); Ver=$ver }",
+      '  } else {',
+      "    foreach ($f in @(Get-ChildItem -LiteralPath $p.InstallLocation -Filter 'codex.exe' -File -Recurse -ErrorAction SilentlyContinue)) {",
+      "      [pscustomobject]@{ Path=$f.FullName; Preferred=($f.FullName -like '*\\app\\resources\\codex.exe'); Primary=($p.Name -like '*PrimaryRuntime*'); Ver=$ver }",
+      '    }',
+      '  }',
+      '})',
+      "$best = $hits | Sort-Object @{Expression='Preferred';Descending=$true}, @{Expression='Primary';Descending=$false}, @{Expression='Ver';Descending=$true} | Select-Object -First 1",
+      'if ($best) { Write-Output $best.Path }',
+    ].join('; ');
+    const psBin = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const probe = spawnSync(
+      existsSync(psBin) ? psBin : 'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', psScript],
+      { encoding: 'utf8', timeout: 12_000, windowsHide: true }
+    );
+    const found = (probe.stdout || '')
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l && existsSync(l));
+    if (found) return found;
+  } catch {
+    // ignore and try direct WindowsApps directory scan
+  }
+
+  // 2. Fallback: scan Program Files\WindowsApps directly when readable
+  try {
+    const winAppsDir = join(process.env.ProgramFiles || 'C:\\Program Files', 'WindowsApps');
+    if (existsSync(winAppsDir)) {
+      const dirs = readdirSync(winAppsDir)
+        .filter((d) => /^OpenAI\.Codex_/i.test(d))
+        .sort((a, b) => {
+          const pa = /PrimaryRuntime/i.test(a) ? 1 : 0;
+          const pb = /PrimaryRuntime/i.test(b) ? 1 : 0;
+          if (pa !== pb) return pa - pb;
+          return compareVersionDesc(a.split('_')[1], b.split('_')[1]);
+        });
+      for (const dir of dirs) {
+        const candidate = join(winAppsDir, dir, 'app', 'resources', 'codex.exe');
+        if (existsSync(candidate)) return candidate;
+      }
+    }
+  } catch {
+    // ignore permission errors on WindowsApps
+  }
+  return null;
+}
+
+function detectCodexBin() {
+  if (process.env.AGENT_CORD_CODEX_BIN && existsSync(process.env.AGENT_CORD_CODEX_BIN)) {
+    return process.env.AGENT_CORD_CODEX_BIN;
+  }
+  const isWin = platform() === 'win32';
+  const candidates = isWin
+    ? [
+        join(process.env.APPDATA || '', 'npm', 'codex.cmd'),
+        join(process.env.LOCALAPPDATA || '', 'Programs', 'codex', 'codex.exe'),
+        join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'codex.exe'),
+        join(process.env.USERPROFILE || homedir(), '.cargo', 'bin', 'codex.exe'),
+        join(process.env.USERPROFILE || homedir(), '.local', 'bin', 'codex.exe'),
+      ]
+    : [
+        '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+        '/opt/homebrew/bin/codex',
+        '/usr/local/bin/codex',
+        join(homedir(), '.local', 'bin', 'codex'),
+        join(homedir(), '.npm-global', 'bin', 'codex'),
+        join(homedir(), '.cargo', 'bin', 'codex'),
+      ];
+  for (const p of candidates) {
+    if (p && existsSync(p)) return p;
+  }
+  if (isWin) {
+    const appxBin = detectWindowsAppxCodexBin();
+    if (appxBin) return appxBin;
+  }
+  // Probe PATH via where / which so npm/winget/nvm shims are discovered automatically
+  try {
+    const probe = spawnSync(isWin ? 'where.exe' : 'which', ['codex'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true,
+    });
+    const first = (probe.stdout || '').trim().split(/\r?\n/).find((line) => line.trim() && existsSync(line.trim()));
+    if (first) return first.trim();
+  } catch {
+    // ignore
+  }
+  return isWin ? 'codex.cmd' : 'codex';
+}
+
+function detectAgyBin() {
+  if (process.env.AGENT_CORD_AGY_BIN && existsSync(process.env.AGENT_CORD_AGY_BIN)) {
+    return process.env.AGENT_CORD_AGY_BIN;
+  }
+  const isWin = platform() === 'win32';
+  const candidates = isWin
+    ? [
+        join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe'),
+        join(process.env.USERPROFILE || homedir(), '.local', 'bin', 'agy.exe'),
+      ]
+    : [
+        join(homedir(), '.local', 'bin', 'agy'),
+        '/opt/homebrew/bin/agy',
+        '/usr/local/bin/agy',
+      ];
+  for (const p of candidates) {
+    if (p && existsSync(p)) return p;
+  }
+  try {
+    const probe = spawnSync(isWin ? 'where.exe' : 'which', ['agy'], { encoding: 'utf8', timeout: 3000 });
+    const first = (probe.stdout || '').trim().split(/\r?\n/).find((line) => line.trim() && existsSync(line.trim()));
+    if (first) return first.trim();
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function probeBinaryVersion(bin) {
+  if (!bin) return null;
+  try {
+    const res = spawnSync(bin, ['--version'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      shell: platform() === 'win32' && /\.(cmd|bat)$/i.test(bin),
+    });
+    if (res.status !== 0) return null;
+    return (res.stdout || res.stderr || '').trim().split('\n')[0] || 'unknown';
+  } catch {
+    return null;
+  }
+}
+
+// --- Minimal RFC6455 WebSocket Frame Codec ---
+function encodeWsFrame(opcode, payloadBuf) {
+  const len = payloadBuf.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x80 | opcode;
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payloadBuf]);
+}
+
+class WsClient {
+  constructor(socket, onMessage, onClose) {
+    this.socket = socket;
+    this.onMessage = onMessage;
+    this.onClose = onClose;
+    this.buf = Buffer.alloc(0);
+    this.fragOpcode = null;
+    this.fragChunks = [];
+    this.closed = false;
+
+    socket.setNoDelay(true);
+    socket.on('data', (chunk) => this._onData(chunk));
+    socket.on('close', () => this._close());
+    socket.on('error', () => this._close());
+  }
+
+  sendText(str) {
+    if (this.closed || this.socket.destroyed) return;
+    this.socket.write(encodeWsFrame(0x1, Buffer.from(str, 'utf8')));
+  }
+
+  sendPong(payload) {
+    if (this.closed || this.socket.destroyed) return;
+    this.socket.write(encodeWsFrame(0xa, payload));
+  }
+
+  sendPing(payload = Buffer.alloc(0)) {
+    if (this.closed || this.socket.destroyed) return;
+    this.socket.write(encodeWsFrame(0x9, payload));
+  }
+
+  close(code = 1000) {
+    if (this.closed) return;
+    try {
+      const b = Buffer.alloc(2);
+      b.writeUInt16BE(code, 0);
+      this.socket.write(encodeWsFrame(0x8, b));
+    } catch {
+      // ignore
+    }
+    this.socket.end();
+    this._close();
+  }
+
+  _close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.onClose?.(this);
+  }
+
+  _onData(chunk) {
+    this.buf = Buffer.concat([this.buf, chunk]);
+    while (this.buf.length >= 2) {
+      const b0 = this.buf[0];
+      const b1 = this.buf[1];
+      const fin = Boolean(b0 & 0x80);
+      const opcode = b0 & 0x0f;
+      const masked = Boolean(b1 & 0x80);
+      let payloadLen = b1 & 0x7f;
+      let offset = 2;
+
+      if (payloadLen === 126) {
+        if (this.buf.length < 4) return;
+        payloadLen = this.buf.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (this.buf.length < 10) return;
+        const big = this.buf.readBigUInt64BE(2);
+        if (big > BigInt(32 * 1024 * 1024)) {
+          this.close(1009);
+          return;
+        }
+        payloadLen = Number(big);
+        offset = 10;
+      }
+
+      const maskLen = masked ? 4 : 0;
+      if (this.buf.length < offset + maskLen + payloadLen) return;
+
+      let payload = this.buf.subarray(offset + maskLen, offset + maskLen + payloadLen);
+      if (masked) {
+        const mask = this.buf.subarray(offset, offset + 4);
+        const unmasked = Buffer.allocUnsafe(payloadLen);
+        for (let i = 0; i < payloadLen; i++) {
+          unmasked[i] = payload[i] ^ mask[i & 3];
+        }
+        payload = unmasked;
+      } else {
+        payload = Buffer.from(payload);
+      }
+
+      this.buf = this.buf.subarray(offset + maskLen + payloadLen);
+
+      if (opcode === 0x8) {
+        this.close(1000);
+        return;
+      }
+      if (opcode === 0x9) {
+        this.sendPong(payload);
+        continue;
+      }
+      if (opcode === 0xa) {
+        continue;
+      }
+
+      if (opcode === 0x0) {
+        this.fragChunks.push(payload);
+        if (fin) {
+          const full = Buffer.concat(this.fragChunks);
+          const kind = this.fragOpcode;
+          this.fragChunks = [];
+          this.fragOpcode = null;
+          if (kind === 0x1) this.onMessage?.(full.toString('utf8'));
+        }
+      } else if (opcode === 0x1 || opcode === 0x2) {
+        if (fin) {
+          if (opcode === 0x1) this.onMessage?.(payload.toString('utf8'));
+        } else {
+          this.fragOpcode = opcode;
+          this.fragChunks = [payload];
+        }
+      }
+    }
+  }
+}
+
+// --- Persistent Codex App-Server Supervisor & Remote AGY Pool ---
+let CODEX_BIN = detectCodexBin();
+let CODEX_VERSION = probeBinaryVersion(CODEX_BIN) || 'unknown';
+const AGY_BIN = detectAgyBin();
+const AGY_VERSION = probeBinaryVersion(AGY_BIN);
+const agyWorkers = new Set();
+
+function refreshCodexBinIfNeeded(force = false) {
+  const missing =
+    force ||
+    !CODEX_BIN ||
+    CODEX_BIN === 'codex.cmd' ||
+    CODEX_BIN === 'codex' ||
+    (/[\\/]/.test(CODEX_BIN) && !existsSync(CODEX_BIN));
+  if (!missing) return;
+  const next = detectCodexBin();
+  if (next && next !== CODEX_BIN) {
+    console.log(`[agent-cord-node] Updated codexBin: ${CODEX_BIN} -> ${next}`);
+    CODEX_BIN = next;
+    CODEX_VERSION = probeBinaryVersion(CODEX_BIN) || 'unknown';
+  } else if (CODEX_VERSION === 'unknown') {
+    CODEX_VERSION = probeBinaryVersion(CODEX_BIN) || 'unknown';
+  }
+}
+
+let child = null;
+let stdoutBuf = '';
+let cachedInitResult = null;
+let pendingInitRpcId = null;
+const clients = new Set();
+
+function broadcast(line) {
+  for (const c of clients) {
+    c.sendText(line);
+  }
+}
+
+function buildRemoteAppServerArgs() {
+  const args = ['app-server'];
+  try {
+    const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
+    const cfgPath = join(codexHome, 'config.toml');
+    if (existsSync(cfgPath)) {
+      const cfgText = readFileSync(cfgPath, 'utf8');
+      if (/^\s*\[plugins\.["']?agent-bridge@agent-bridge["']?\]/m.test(cfgText)) {
+        args.push('-c', 'plugins.agent-bridge@agent-bridge.enabled=false');
+      }
+      if (/^\s*\[mcp_servers\.["']?agent-bridge["']?\]/m.test(cfgText)) {
+        args.push('-c', 'mcp_servers.agent-bridge.enabled=false');
+      }
+      // Remote workers must not recurse back into AgentCord (guarantees max delegation depth <= 1)
+      if (/^\s*\[mcp_servers\.["']?agent-cord["']?\]/m.test(cfgText)) {
+        args.push('-c', 'mcp_servers.agent-cord.enabled=false');
+      }
+    }
+  } catch {
+    // ignore unreadable config.toml
+  }
+  args.push('--listen', 'stdio://');
+  return args;
+}
+
+function ensureAppServer() {
+  if (child && !child.killed && child.exitCode === null) return child;
+  cachedInitResult = null;
+  pendingInitRpcId = null;
+  stdoutBuf = '';
+  refreshCodexBinIfNeeded(false);
+
+  const needsShell = platform() === 'win32' && /\.(cmd|bat)$/i.test(CODEX_BIN);
+  const appServerArgs = buildRemoteAppServerArgs();
+  console.log(`[agent-cord-node] Spawning ${CODEX_BIN} ${appServerArgs.join(' ')} (cwd=${DEFAULT_CWD})`);
+  const spawned = spawn(CODEX_BIN, appServerArgs, {
+    cwd: existsSync(DEFAULT_CWD) ? DEFAULT_CWD : process.cwd(),
+    env: { ...process.env, AGENT_CORD_WORKER: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    shell: needsShell,
+    windowsHide: true,
+  });
+  child = spawned;
+
+  spawned.stdin?.on('error', () => {});
+
+  spawned.on('error', (err) => {
+    console.error(`[agent-cord-node] Failed to spawn ${CODEX_BIN}: ${err.message}`);
+    if (child === spawned) {
+      child = null;
+      cachedInitResult = null;
+      pendingInitRpcId = null;
+    }
+    refreshCodexBinIfNeeded(true);
+  });
+
+  spawned.stdout.setEncoding('utf8');
+  spawned.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk;
+    let idx;
+    while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+      const line = stdoutBuf.slice(0, idx).trim();
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (!line) continue;
+      if (pendingInitRpcId !== null) {
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed.id === pendingInitRpcId && parsed.result !== undefined) {
+            cachedInitResult = parsed.result;
+            pendingInitRpcId = null;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      broadcast(line);
+    }
+  });
+
+  spawned.stderr.setEncoding('utf8');
+  spawned.stderr.on('data', (chunk) => {
+    const text = chunk.trim();
+    if (text) console.error(`[codex-stderr] ${text}`);
+  });
+
+  spawned.on('exit', (code, signal) => {
+    console.warn(`[agent-cord-node] codex app-server exited (code=${code}, signal=${signal})`);
+    if (child === spawned) {
+      child = null;
+      cachedInitResult = null;
+      pendingInitRpcId = null;
+    }
+    if (code !== 0) refreshCodexBinIfNeeded(true);
+  });
+
+  return spawned;
+}
+
+function handleClientJsonRpc(client, rawText) {
+  const proc = ensureAppServer();
+  for (const line of rawText.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+
+    // Smooth reconnect: replay cached initialize result if codex app-server is already initialized
+    if (msg.method === 'initialize' && msg.id !== undefined) {
+      if (cachedInitResult !== null) {
+        client.sendText(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: cachedInitResult }));
+        continue;
+      }
+      pendingInitRpcId = msg.id;
+    } else if (msg.method === 'initialized' && msg.id === undefined && cachedInitResult !== null) {
+      // Already initialized on the underlying app-server
+      continue;
+    }
+
+    if (proc.stdin && proc.stdin.writable) {
+      proc.stdin.write(trimmed + '\n');
+    }
+  }
+}
+
+// --- Safe Local Raster Image Serving (/media) ---
+const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const RASTER_IMAGE_MIME = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+});
+
+function stripOuterDelimiters(str) {
+  let s = String(str || '').trim();
+  if (
+    (s.startsWith('<') && s.endsWith('>')) ||
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'"))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function expandTildePath(p) {
+  if (p === '~') return homedir();
+  if (p.startsWith('~/') || p.startsWith('~\\')) {
+    return resolve(homedir(), p.slice(2));
+  }
+  return p;
+}
+
+function normalizeRemotePath(raw, isWin) {
+  let p = stripOuterDelimiters(raw);
+  if (!p) return { ok: false, status: 400, error: 'Missing path parameter' };
+  if (p.includes('\0')) return { ok: false, status: 400, error: 'Invalid path' };
+
+  if (/^file:\/\/[A-Za-z]:[\\/]/i.test(p)) {
+    p = `file:///${p.slice(7)}`;
+  }
+
+  if (/^file:\/\//i.test(p)) {
+    try {
+      const u = new URL(p);
+      u.hash = '';
+      u.search = '';
+      p = fileURLToPath(u);
+    } catch {
+      return { ok: false, status: 400, error: 'Invalid file:// URL' };
+    }
+  }
+
+  if (isWin) {
+    p = p.replace(/^\/+([A-Za-z]:[\\/])/, '$1');
+  }
+
+  return { ok: true, path: expandTildePath(p) };
+}
+
+function serveMediaRequest(req, res, url) {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.writeHead(405, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Method not allowed' }));
+    return;
+  }
+
+  const isWin = platform() === 'win32';
+  const norm = normalizeRemotePath(url.searchParams.get('path') || '', isWin);
+  if (!norm.ok) {
+    res.writeHead(norm.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: norm.error }));
+    return;
+  }
+  const p = norm.path;
+  const rawCwd = stripOuterDelimiters(url.searchParams.get('cwd') || '');
+  const normCwd = rawCwd ? normalizeRemotePath(rawCwd, isWin) : null;
+  const baseCwd = normCwd?.ok ? normCwd.path : DEFAULT_CWD;
+
+  const resolveCandidate = (candidate) => (isAbsolute(candidate) ? resolve(candidate) : resolve(baseCwd, candidate));
+  const stripLineAnchor = (str) =>
+    str
+      .replace(/#L?\d+(?:[-:]L?\d+)?$/i, '')
+      .replace(/^(.*[^:\\/]):\d+(?:[-:]\d+)?$/, '$1');
+  const candidates = [];
+  const pushCandidate = (cand) => {
+    const resolved = resolveCandidate(cand);
+    if (!candidates.includes(resolved)) candidates.push(resolved);
+    const stripped = stripLineAnchor(cand);
+    if (stripped && stripped !== cand) {
+      const resolvedStripped = resolveCandidate(stripped);
+      if (!candidates.includes(resolvedStripped)) candidates.push(resolvedStripped);
+    }
+  };
+  pushCandidate(p);
+  if (/%[0-9A-Fa-f]{2}/.test(p)) {
+    try {
+      const decoded = decodeURIComponent(p);
+      if (decoded !== p && !decoded.includes('\0')) {
+        const cleanDecoded = isWin ? decoded.replace(/^\/+([A-Za-z]:[\\/])/, '$1') : decoded;
+        pushCandidate(cleanDecoded);
+      }
+    } catch {
+      // ignore malformed percent sequence
+    }
+  }
+  if (isWin) {
+    const msys = p.match(/^\/([A-Za-z])\/(.+)$/);
+    if (msys) {
+      pushCandidate(`${msys[1].toUpperCase()}:/${msys[2]}`);
+    }
+  }
+
+  if (!candidates.some((c) => RASTER_IMAGE_MIME[extname(c).toLowerCase()])) {
+    res.writeHead(415, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Unsupported media type (raster images only)' }));
+    return;
+  }
+
+  let realPath = null;
+  let lastErr = null;
+  for (const cand of candidates) {
+    try {
+      realPath = realpathSync(cand);
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (!realPath) {
+    const status = lastErr?.code === 'EACCES' || lastErr?.code === 'EPERM' ? 403 : 404;
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: status === 403 ? 'Permission denied' : 'Image file not found' }));
+    return;
+  }
+
+  const mime = RASTER_IMAGE_MIME[extname(realPath).toLowerCase()];
+  if (!mime) {
+    res.writeHead(415, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Unsupported media type (raster images only)' }));
+    return;
+  }
+
+  let st;
+  try {
+    st = statSync(realPath);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Image file not found' }));
+    return;
+  }
+
+  if (!st.isFile()) {
+    res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Not a regular file' }));
+    return;
+  }
+  if (st.size > MAX_MEDIA_BYTES) {
+    res.writeHead(413, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Image exceeds 20 MB limit' }));
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Type': mime,
+    'Content-Length': String(st.size),
+    'Cache-Control': 'private, max-age=300',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'",
+    'Referrer-Policy': 'no-referrer',
+  });
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = createReadStream(realPath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Failed to read image file' }));
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+// --- Safe Local Streaming File Upload (/upload — any file up to 256 MB) ---
+const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
+const UPLOAD_DIR = process.env.AGENT_CORD_UPLOAD_DIR || join(homedir(), '.agent-cord', 'uploads');
+
+function detectRasterSignature(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return null;
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { ext: '.png', mime: 'image/png' };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { ext: '.jpg', mime: 'image/jpeg' };
+  if (buf.length >= 6) {
+    const hdr = buf.subarray(0, 6).toString('ascii');
+    if (hdr === 'GIF87a' || hdr === 'GIF89a') return { ext: '.gif', mime: 'image/gif' };
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { ext: '.webp', mime: 'image/webp' };
+  }
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return { ext: '.bmp', mime: 'image/bmp' };
+  if (
+    buf.length >= 12 &&
+    buf.subarray(4, 8).toString('ascii') === 'ftyp' &&
+    /avif|avis|mif1/i.test(buf.subarray(8, Math.min(buf.length, 32)).toString('ascii'))
+  ) {
+    return { ext: '.avif', mime: 'image/avif' };
+  }
+  return null;
+}
+
+function handleUploadRequest(req, res, url) {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method !== 'POST') {
+    res.writeHead(405, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Method not allowed' }));
+    return;
+  }
+  const contentLength = Number(req.headers['content-length'] || 0);
+  if (contentLength > MAX_UPLOAD_BYTES) {
+    res.writeHead(413, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'File upload exceeds 256 MB limit' }));
+    return;
+  }
+  try {
+    mkdirSync(UPLOAD_DIR, { recursive: true });
+  } catch (err) {
+    res.writeHead(500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: err?.message || 'Failed to prepare upload directory' }));
+    return;
+  }
+
+  const tmpPath = join(UPLOAD_DIR, `.upload-${Date.now()}-${randomBytes(6).toString('hex')}.part`);
+  const out = createWriteStream(tmpPath, { mode: 0o600 });
+  let total = 0;
+  let headBuf = Buffer.alloc(0);
+  let settled = false;
+
+  const cleanupTmp = () => {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  };
+
+  const fail = (status, message) => {
+    if (settled) return;
+    settled = true;
+    try {
+      out.destroy();
+    } catch {
+      // ignore
+    }
+    cleanupTmp();
+    if (!res.headersSent) {
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ error: message }));
+    }
+  };
+
+  out.on('error', (err) => fail(500, err?.message || 'Failed to write upload'));
+
+  req.on('data', (chunk) => {
+    if (settled) return;
+    total += chunk.length;
+    if (total > MAX_UPLOAD_BYTES) {
+      fail(413, 'File upload exceeds 256 MB limit');
+      req.destroy();
+      return;
+    }
+    if (headBuf.length < 32) {
+      headBuf = Buffer.concat([headBuf, chunk.subarray(0, 32 - headBuf.length)]);
+    }
+    if (!out.write(chunk)) {
+      req.pause();
+      out.once('drain', () => {
+        if (!settled) req.resume();
+      });
+    }
+  });
+
+  req.on('aborted', () => fail(400, 'Upload aborted'));
+  req.on('error', (err) => fail(400, err?.message || 'Upload read error'));
+  req.on('end', () => {
+    if (!settled) out.end();
+  });
+
+  out.on('finish', () => {
+    if (settled) return;
+    if (total === 0) {
+      fail(400, 'Empty upload body');
+      return;
+    }
+    try {
+      const sig = detectRasterSignature(headBuf);
+      const isImage = Boolean(sig);
+      const rawName = String(url.searchParams.get('name') || 'file').split(/[\\/]+/).pop() || 'file';
+      const rawExt = extname(rawName);
+      const safeExt = rawExt && /^\.[a-zA-Z0-9._-]{1,16}$/.test(rawExt) ? rawExt : '';
+      const rawStem = safeExt ? rawName.slice(0, -safeExt.length) : rawName;
+      const stem =
+        rawStem
+          .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '-')
+          .replace(/\s+/g, '_')
+          .replace(/^\.+/, '')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 64) || 'file';
+      const finalExt = safeExt || (isImage ? sig.ext : '');
+      const fileName = `${stem}${finalExt}`;
+      const uniqueName = `${Date.now()}-${randomBytes(4).toString('hex')}-${fileName}`;
+      const destPath = join(UPLOAD_DIR, uniqueName);
+      renameSync(tmpPath, destPath);
+      settled = true;
+      res.writeHead(201, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          path: destPath,
+          fileName,
+          savedName: uniqueName,
+          size: total,
+          mime: isImage
+            ? sig.mime
+            : String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim() ||
+              'application/octet-stream',
+          isImage,
+        })
+      );
+    } catch (err) {
+      fail(500, err?.message || 'Failed to finalize uploaded file');
+    }
+  });
+}
+
+// --- Safe Local File Download (/download) ---
+const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+const SENSITIVE_EXTS = new Set(['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.kdbx']);
+const SENSITIVE_BASENAMES = new Set([
+  '.env',
+  'id_rsa',
+  'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.pgpass',
+  'shadow',
+  'gshadow',
+  'master.passwd',
+  'sam',
+  'credentials.json',
+]);
+
+function isBlockedSensitiveFile(realPath) {
+  const norm = String(realPath || '').replace(/\\/g, '/').toLowerCase();
+  const base = basename(realPath || '').toLowerCase();
+  const ext = extname(base).toLowerCase();
+  if (!base) return true;
+  if (SENSITIVE_BASENAMES.has(base) || base.startsWith('.env.')) return true;
+  if (SENSITIVE_EXTS.has(ext)) return true;
+  if (norm.includes('/.ssh/') || norm.includes('/.aws/') || norm.includes('/.gnupg/')) return true;
+  if (norm.endsWith('/.kube/config') || norm.endsWith('/.codex/auth.json')) return true;
+  if (norm.endsWith('/.agent-cord/config.json') || norm.endsWith('/.agent-cord/cord.db')) return true;
+  if (norm.endsWith('/etc/shadow') || norm.endsWith('/etc/master.passwd')) return true;
+  return false;
+}
+
+function buildDownloadDisposition(rawFileName) {
+  const safeRaw = String(rawFileName || 'file').replace(/[\r\n"/\\]/g, '-').trim() || 'file';
+  const ext = extname(safeRaw);
+  const stem = ext ? safeRaw.slice(0, -ext.length) : safeRaw;
+  const asciiStem = stem.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'file';
+  const asciiExt = ext.replace(/[^a-zA-Z0-9.]/g, '');
+  const utf8Name = encodeURIComponent(safeRaw).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `attachment; filename="${asciiStem}${asciiExt}"; filename*=UTF-8''${utf8Name}`;
+}
+
+function serveDownloadRequest(req, res, url) {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.writeHead(405, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Method not allowed' }));
+    return;
+  }
+
+  const isWin = platform() === 'win32';
+  const norm = normalizeRemotePath(url.searchParams.get('path') || '', isWin);
+  if (!norm.ok) {
+    res.writeHead(norm.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: norm.error }));
+    return;
+  }
+  const p = norm.path;
+  const rawCwd = stripOuterDelimiters(url.searchParams.get('cwd') || '');
+  const normCwd = rawCwd ? normalizeRemotePath(rawCwd, isWin) : null;
+  const baseCwd = normCwd?.ok ? normCwd.path : DEFAULT_CWD;
+
+  const resolveCandidate = (candidate) => (isAbsolute(candidate) ? resolve(candidate) : resolve(baseCwd, candidate));
+  const stripLineAnchor = (str) =>
+    str
+      .replace(/#L?\d+(?:[-:]L?\d+)?$/i, '')
+      .replace(/^(.*[^:\\/]):\d+(?:[-:]\d+)?$/, '$1');
+  const candidates = [];
+  const pushCandidate = (cand) => {
+    const resolved = resolveCandidate(cand);
+    if (!candidates.includes(resolved)) candidates.push(resolved);
+    const stripped = stripLineAnchor(cand);
+    if (stripped && stripped !== cand) {
+      const resolvedStripped = resolveCandidate(stripped);
+      if (!candidates.includes(resolvedStripped)) candidates.push(resolvedStripped);
+    }
+  };
+  pushCandidate(p);
+  if (/%[0-9A-Fa-f]{2}/.test(p)) {
+    try {
+      const decoded = decodeURIComponent(p);
+      if (decoded !== p && !decoded.includes('\0')) {
+        const cleanDecoded = isWin ? decoded.replace(/^\/+([A-Za-z]:[\\/])/, '$1') : decoded;
+        pushCandidate(cleanDecoded);
+      }
+    } catch {
+      // ignore malformed percent sequence
+    }
+  }
+  if (isWin) {
+    const msys = p.match(/^\/([A-Za-z])\/(.+)$/);
+    if (msys) {
+      pushCandidate(`${msys[1].toUpperCase()}:/${msys[2]}`);
+    }
+  }
+
+  let realPath = null;
+  let lastErr = null;
+  for (const cand of candidates) {
+    try {
+      realPath = realpathSync(cand);
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (!realPath) {
+    const status = lastErr?.code === 'EACCES' || lastErr?.code === 'EPERM' ? 403 : 404;
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: status === 403 ? 'Permission denied' : 'File not found' }));
+    return;
+  }
+
+  if (isBlockedSensitiveFile(realPath)) {
+    res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Download blocked for sensitive credential/config file' }));
+    return;
+  }
+
+  let st;
+  try {
+    st = statSync(realPath);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'File not found' }));
+    return;
+  }
+  if (!st.isFile()) {
+    res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Not a regular file' }));
+    return;
+  }
+  if (st.size > MAX_DOWNLOAD_BYTES) {
+    res.writeHead(413, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'File exceeds 256 MB download limit' }));
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': String(st.size),
+    'Content-Disposition': buildDownloadDisposition(basename(realPath)),
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'",
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+  });
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = createReadStream(realPath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Failed to read file' }));
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+// --- HTTP + WebSocket Server ---
+const server = createServer((req, res) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+  if (!checkAuth(req, url)) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Unauthorized' }));
+    return;
+  }
+  if (url.pathname === '/media') {
+    serveMediaRequest(req, res, url);
+    return;
+  }
+  if (url.pathname === '/download') {
+    serveDownloadRequest(req, res, url);
+    return;
+  }
+  if (url.pathname === '/upload') {
+    handleUploadRequest(req, res, url);
+    return;
+  }
+  if (url.pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        service: 'agent-cord-remote-node',
+        hostname: hostname(),
+        os: platform(),
+        arch: arch(),
+        codexBin: CODEX_BIN,
+        codexVersion: CODEX_VERSION,
+        agyBin: AGY_BIN,
+        agyVersion: AGY_VERSION,
+        agyAvailable: Boolean(AGY_BIN && AGY_VERSION),
+        defaultCwd: DEFAULT_CWD,
+        uptimeSec: Math.floor(process.uptime()),
+        appServerAlive: Boolean(child && !child.killed && child.exitCode === null),
+        connectedHubs: clients.size,
+      })
+    );
+    return;
+  }
+  if (url.pathname === '/agy/models') {
+    const agyBin = AGY_BIN || detectAgyBin();
+    if (!agyBin) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'agy CLI not installed on this remote node' }));
+      return;
+    }
+    const ver = probeBinaryVersion(agyBin);
+    const proc = spawn(agyBin, ['models'], { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      try { proc.kill('SIGTERM'); } catch {}
+    }, 15_000);
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (c) => { out += c; });
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', (c) => { err += c; });
+    proc.on('exit', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 && !out.trim()) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.trim() || `agy models exited (${code})`, version: ver }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, version: ver, raw: out + '\n' + err }));
+    });
+    return;
+  }
+  if (url.pathname === '/agy/usage') {
+    const agyBin = AGY_BIN || detectAgyBin();
+    if (!agyBin) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'agy CLI not installed on this remote node' }));
+      return;
+    }
+    const ver = probeBinaryVersion(agyBin);
+    const proc = spawn(agyBin, ['usage', '--json'], { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      try { proc.kill('SIGTERM'); } catch {}
+    }, 15_000);
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (c) => { out += c; });
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', (c) => { err += c; });
+    proc.on('error', (e) => {
+      clearTimeout(timer);
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message || 'Failed to spawn agy usage', version: ver }));
+    });
+    proc.on('exit', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 && !out.trim()) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.trim() || `agy usage exited (${code})`, version: ver }));
+        return;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(out.trim());
+      } catch {
+        parsed = null;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, version: ver, json: parsed, raw: out + (err ? '\n' + err : '') }));
+    });
+    return;
+  }
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Not found' }));
+});
+
+server.on('upgrade', (req, socket) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+  const isCodexWs = url.pathname === '/ws' || url.pathname === '/';
+  const isAgyWs = url.pathname === '/agy/ws';
+  if (!isCodexWs && !isAgyWs) {
+    socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  if (!checkAuth(req, url)) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const key = req.headers['sec-websocket-key'];
+  if (!key) {
+    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  if (isAgyWs) {
+    const agyBin = AGY_BIN || detectAgyBin();
+    if (!agyBin) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+
+    const model = url.searchParams.get('model') || 'gemini-2.5-pro';
+    const reqCwd = url.searchParams.get('cwd') || DEFAULT_CWD;
+    const convId = url.searchParams.get('conversationId') || '';
+    const useSandbox = url.searchParams.get('sandbox') === '1';
+    const autoApprove = url.searchParams.get('autoApprove') !== '0';
+
+    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--model', model];
+    if (convId) args.push('--conversation', convId);
+    if (useSandbox) args.push('--sandbox');
+    if (autoApprove) args.push('--dangerously-skip-permissions');
+
+    const agyProc = spawn(agyBin, args, {
+      cwd: existsSync(reqCwd) ? reqCwd : DEFAULT_CWD,
+      env: { ...process.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    agyWorkers.add(agyProc);
+
+    let agyBuf = '';
+    const wsClient = new WsClient(
+      socket,
+      (text) => {
+        if (agyProc.stdin && agyProc.stdin.writable) {
+          for (const line of text.split('\n')) {
+            if (line.trim()) agyProc.stdin.write(line.trim() + '\n');
+          }
+        }
+      },
+      () => {
+        agyWorkers.delete(agyProc);
+        try {
+          agyProc.stdin?.end();
+          agyProc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    agyProc.stdout.setEncoding('utf8');
+    agyProc.stdout.on('data', (chunk) => {
+      agyBuf += chunk;
+      let idx;
+      while ((idx = agyBuf.indexOf('\n')) !== -1) {
+        const line = agyBuf.slice(0, idx).trim();
+        agyBuf = agyBuf.slice(idx + 1);
+        if (line) wsClient.sendText(line);
+      }
+    });
+    agyProc.on('exit', (code) => {
+      agyWorkers.delete(agyProc);
+      wsClient.close(code === 0 ? 1000 : 1011);
+    });
+    return;
+  }
+
+  const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  );
+
+  const client = new WsClient(
+    socket,
+    (text) => handleClientJsonRpc(client, text),
+    (c) => {
+      clients.delete(c);
+      console.log(`[agent-cord-node] Hub disconnected (active hubs: ${clients.size})`);
+    }
+  );
+  clients.add(client);
+  console.log(`[agent-cord-node] Hub connected (active hubs: ${clients.size})`);
+  ensureAppServer();
+});
+
+// Periodic WS keepalive ping so Tailscale/NAT relays never drop idle sockets
+const keepaliveTimer = setInterval(() => {
+  for (const c of clients) {
+    try {
+      c.sendPing();
+    } catch {
+      // ignore
+    }
+  }
+}, 25_000);
+keepaliveTimer.unref?.();
+
+function startListening(bindAddr) {
+  server.once('error', (err) => {
+    if (err.code === 'EADDRNOTAVAIL' && bindAddr !== '0.0.0.0') {
+      console.warn(`[agent-cord-node] Bind address ${bindAddr} unavailable yet; falling back to 0.0.0.0:${PORT}`);
+      startListening('0.0.0.0');
+      return;
+    }
+    console.error(`[agent-cord-node] Listen error on ${bindAddr}:${PORT}:`, err.message);
+    process.exit(1);
+  });
+  server.listen(PORT, bindAddr, () => {
+    console.log(`[agent-cord-node] Listening on ws://${bindAddr}:${PORT}/ws (health: http://${bindAddr}:${PORT}/health)`);
+    console.log(`[agent-cord-node] Codex: ${CODEX_BIN} (${CODEX_VERSION}) | cwd: ${DEFAULT_CWD}`);
+  });
+}
+
+startListening(BIND);
+
+function shutdown() {
+  clearInterval(keepaliveTimer);
+  for (const c of clients) c.close(1001);
+  for (const p of agyWorkers) {
+    try {
+      p.stdin?.end();
+      p.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+  agyWorkers.clear();
+  if (child && !child.killed) {
+    try {
+      child.stdin?.end();
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+  server.closeAllConnections?.();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 250).unref();
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
