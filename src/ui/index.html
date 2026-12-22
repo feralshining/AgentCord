@@ -1,0 +1,835 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>AgentCord — Codex · Gemini · Claude 멀티 모델 허브</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css?display=swap" />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&amp;display=swap" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- 1. Far-left Discord Server / Node Rail -->
+      <nav class="node-rail" aria-label="노드 서버 목록">
+        <button class="rail-item active" data-node-filter="all" title="전체 노드 통합 보기">
+          <span class="rail-pill"></span>
+          <span class="rail-icon rail-brand" aria-hidden="true">AC</span>
+        </button>
+        <div class="rail-sep"></div>
+        <div id="rail-nodes" class="rail-nodes"></div>
+        <div class="rail-sep"></div>
+        <button id="btn-rail-new" class="rail-item rail-action" title="새 채널 만들기">
+          <span class="rail-icon" aria-hidden="true">+</span>
+        </button>
+        <button id="btn-rail-remote" class="rail-item rail-action" title="원격 노드 연결 · Tailscale 설정">
+          <span class="rail-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18"/></svg>
+          </span>
+        </button>
+      </nav>
+
+      <!-- 2. Left Channel Sidebar -->
+      <aside id="channel-sidebar" class="channel-sidebar" aria-label="채널 목록">
+        <header class="guild-header">
+          <div class="guild-title-wrap">
+            <h1 id="guild-title" class="guild-title">AgentCord</h1>
+            <span id="ws-badge" class="ws-badge connecting" title="실시간 WebSocket 상태">연결 중</span>
+          </div>
+          <button id="btn-new-channel" class="icon-btn" title="새 채널 만들기" aria-label="새 채널 만들기">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </header>
+
+        <div class="sidebar-search-wrap">
+          <button id="quick" class="sidebar-search">⌘K 빠른 이동</button>
+          <input id="channel-filter" class="sidebar-search" type="search" placeholder="채널 필터..." autocomplete="off" />
+        </div>
+
+        <div class="channel-scroll">
+          <section id="sec-running" class="channel-section hidden">
+            <div class="section-label">
+              <span>실행 중</span>
+              <span id="running-count" class="count-pill">0</span>
+            </div>
+            <div id="running-list" class="channel-list"></div>
+          </section>
+
+          <section class="channel-section">
+            <div class="section-label">
+              <span>채널</span>
+              <span id="channel-count" class="count-pill">0</span>
+            </div>
+            <div id="channel-list" class="channel-list"></div>
+          </section>
+        </div>
+
+        <footer class="profile-dock">
+          <div class="profile-user">
+            <div class="avatar avatar-owner avatar-sm" id="owner-icon"></div>
+            <div class="profile-meta">
+              <div class="profile-name">Owner <small>YOU</small></div>
+              <div id="profile-sub" class="profile-sub">로컬 허브 연결됨</div>
+            </div>
+          </div>
+          <div class="profile-actions">
+            <button id="density" class="icon-btn" title="메시지 밀도" aria-label="메시지 밀도 전환"></button>
+            <button id="sound" class="icon-btn" title="알림음" aria-label="알림음 토글"></button>
+            <button id="btn-open-remote" class="icon-btn" title="원격 노드 연결 가이드" aria-label="원격 노드 설정">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            </button>
+          </div>
+        </footer>
+      </aside>
+
+      <!-- 3. Center Main Chat Area -->
+      <main class="chat-main">
+        <header class="chat-header">
+          <div class="chat-header-left">
+            <button id="btn-mobile-channels" class="icon-btn mobile-only" aria-label="채널 열기">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+            </button>
+            <span class="hash-icon" aria-hidden="true">#</span>
+            <h2 id="active-channel-name" class="channel-heading">general</h2>
+            <span id="active-node-pill" class="node-pill node-mac">MAC</span>
+            <button type="button" id="btn-hdr-auto-goal" class="hdr-auto-goal-pill hidden" title="오토 GOAL 켜짐 — 이 채널의 일반 메시지도 완료·독립 검증까지 자동 실행됩니다 (클릭하여 끄기)">
+              <span class="auto-goal-dot" aria-hidden="true"></span>
+              <span>GOAL ON</span>
+            </button>
+            <div class="model-picker-anchor">
+              <button type="button" id="btn-model-picker" class="model-picker-btn" title="모델 단일/복수 선택">
+                <span id="hdr-model-dots" class="model-dots"></span>
+                <span id="hdr-model-label">gpt-5.3-codex</span>
+                <span class="caret" aria-hidden="true">▾</span>
+              </button>
+              <div id="model-popover" class="model-popover hidden" role="dialog" aria-label="멀티 모델 선택">
+                <div class="popover-head">
+                  <div>
+                    <div class="popover-title">멀티 모델 선택 (Codex · Antigravity 통합)</div>
+                    <div id="popover-subtitle" class="popover-sub">1개 선택 시 단일 대화, 2개 이상 선택 시 병렬 비교</div>
+                  </div>
+                </div>
+                <div class="popover-tabs" role="tablist">
+                  <button type="button" class="popover-tab active" data-provider-tab="all">전체</button>
+                  <button type="button" class="popover-tab" data-provider-tab="codex">Codex (GPT)</button>
+                  <button type="button" class="popover-tab" data-provider-tab="antigravity">Antigravity (Gemini·Claude)</button>
+                </div>
+                <div class="popover-presets">
+                  <button type="button" class="preset-btn" data-preset="default">기본 (Codex)</button>
+                  <button type="button" class="preset-btn" data-preset="gpt-gemini">Codex + Gemini 듀오</button>
+                  <button type="button" class="preset-btn" data-preset="trio3">3사 트리오 (GPT+Gemini+Claude)</button>
+                  <button type="button" class="preset-btn" data-preset="gemini-all">Gemini 전체</button>
+                </div>
+                <div id="popover-model-list" class="popover-model-list"></div>
+                <div class="popover-custom-row">
+                  <input id="popover-custom-model" type="text" placeholder="모델 ID 추가 (예: agy:gemini-2.5-pro)..." />
+                  <button type="button" id="btn-add-custom-model" class="btn btn-secondary btn-sm">추가</button>
+                </div>
+              </div>
+            </div>
+            <span id="active-cwd-pill" class="cwd-pill" title="작업 디렉토리">~</span>
+          </div>
+          <div class="chat-header-right">
+            <select id="hdr-effort" class="hdr-select" title="추론 강도 (Effort)">
+              <option value="low">effort: low</option>
+              <option value="medium">effort: medium</option>
+              <option value="high">effort: high</option>
+              <option value="xhigh">effort: xhigh</option>
+              <option value="max">effort: max</option>
+              <option value="ultra">effort: ultra</option>
+              <option value="persistent">effort: persistent</option>
+            </select>
+            <button type="button" id="btn-hdr-fast" class="hdr-fast-btn" aria-pressed="false" title="Codex Fast 모드 전환 (1.5–2x 속도)">
+              <svg class="fast-icon" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 6v12l8.5-6L13 6zM4 6v12l8.5-6L4 6z"/></svg>
+              <span>Fast</span>
+            </button>
+            <select id="hdr-sandbox" class="hdr-select" title="샌드박스 권한">
+              <option value="read-only">읽기 전용</option>
+              <option value="workspace-write">작업폴더 쓰기</option>
+              <option value="danger-full-access">전체 권한</option>
+            </select>
+            <input id="msg-search-input" class="hdr-search" type="search" placeholder="메시지 검색..." autocomplete="off" />
+            <button id="btn-stop-turn" class="btn btn-danger btn-sm hidden" title="실행 중인 모든 Codex 턴 즉시 중단">중단</button>
+            <button id="btn-usage" class="icon-btn" title="모델 사용량 · 계정 쿼터 보기 (/usage)" aria-label="모델 사용량 및 계정 쿼터">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/></svg>
+            </button>
+            <button id="btn-handoff" class="icon-btn" title="컨텍스트 압축 핸드오프 — 다른 세션/모델로 인계 (/handoff)" aria-label="컨텍스트 압축 핸드오프">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M4 20L21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>
+            </button>
+            <button id="btn-export-md" class="icon-btn" title="현재 채널 Markdown 내보내기" aria-label="Markdown 내보내기">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </button>
+            <div class="reading-anchor">
+              <button type="button" id="btn-reading-prefs" class="icon-btn reading-trigger" title="읽기 설정 (테마 · 글자 크기 · 읽기 폭 · 효과)" aria-label="읽기 설정">
+                <span class="aa-glyph" aria-hidden="true">Aa</span>
+              </button>
+              <div id="reading-popover" class="reading-popover hidden" role="dialog" aria-label="읽기 환경 설정">
+                <div class="reading-pop-head">
+                  <div>
+                    <div class="popover-title">읽기 환경 &amp; 시각 효과</div>
+                    <div class="popover-sub">긴 글을 눈 편하게 읽도록 맞춤 조절</div>
+                  </div>
+                  <button type="button" id="btn-reading-reset" class="link-btn">기본값</button>
+                </div>
+                <div class="reading-pop-body">
+                  <div class="reading-section">
+                    <div class="reading-label">읽기 테마</div>
+                    <div class="reading-theme-grid">
+                      <button type="button" class="theme-card" data-read-theme="warm">
+                        <span class="theme-swatch swatch-warm"><i></i><i></i></span>
+                        <span>Warm Charcoal</span>
+                      </button>
+                      <button type="button" class="theme-card" data-read-theme="classic">
+                        <span class="theme-swatch swatch-classic"><i></i><i></i></span>
+                        <span>Discord Dark</span>
+                      </button>
+                      <button type="button" class="theme-card" data-read-theme="midnight">
+                        <span class="theme-swatch swatch-midnight"><i></i><i></i></span>
+                        <span>Midnight OLED</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="reading-section">
+                    <div class="reading-label-row">
+                      <span class="reading-label">글자 크기</span>
+                      <span id="read-size-badge" class="reading-val-badge">15px</span>
+                    </div>
+                    <div class="seg-group" role="group" aria-label="글자 크기">
+                      <button type="button" class="seg-btn" data-read-size="sm">작게</button>
+                      <button type="button" class="seg-btn" data-read-size="md">기본</button>
+                      <button type="button" class="seg-btn" data-read-size="lg">크게</button>
+                      <button type="button" class="seg-btn" data-read-size="xl">아주 크게</button>
+                    </div>
+                  </div>
+                  <div class="reading-section">
+                    <div class="reading-label">읽기 폭</div>
+                    <div class="seg-group" role="group" aria-label="읽기 폭">
+                      <button type="button" class="seg-btn" data-read-width="comfort">편안한 폭 (76ch)</button>
+                      <button type="button" class="seg-btn" data-read-width="wide">전체 폭</button>
+                    </div>
+                  </div>
+                  <div class="reading-toggles">
+                    <label class="toggle-row">
+                      <span class="toggle-meta">
+                        <strong>세련된 시각 효과</strong>
+                        <small>글래스 깊이감 · 스트리밍 글로우 · 부드러운 모션</small>
+                      </span>
+                      <input type="checkbox" id="toggle-read-fx" />
+                    </label>
+                    <label class="toggle-row">
+                      <span class="toggle-meta">
+                        <strong>코드 줄 번호 표시</strong>
+                        <small>복사 시 줄 번호는 자동 제외</small>
+                      </span>
+                      <input type="checkbox" id="toggle-code-lines" />
+                    </label>
+                    <label class="toggle-row">
+                      <span class="toggle-meta">
+                        <strong>도구 활동 로그 자동 요약</strong>
+                        <small>완료된 다중 명령·파일 로그를 1줄로 정리</small>
+                      </span>
+                      <input type="checkbox" id="toggle-group-acts" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <button type="button" id="btn-zen-mode" class="icon-btn desktop-only-btn" title="집중 읽기 모드 전환 (⌘.)" aria-label="집중 읽기 모드">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            </button>
+            <button id="btn-reset-thread" class="icon-btn" title="Codex 스레드 컨텍스트 초기화" aria-label="스레드 초기화">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            </button>
+            <button id="pins" class="icon-btn" title="고정된 메시지" aria-label="고정된 메시지">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+            </button>
+            <button id="btn-toggle-members" class="icon-btn active" title="참여자 및 채널 설정 패널" aria-label="참여자 패널 토글">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Pending Approvals Banner -->
+        <div id="approval-banner" class="approval-banner hidden"></div>
+
+        <!-- Active GOAL / RELAY Loop Banner -->
+        <div id="loop-banner" class="loop-banner hidden"></div>
+
+        <!-- Pending Compressed Context Handoff Banner -->
+        <div id="handoff-pending-banner" class="handoff-pending-banner hidden"></div>
+
+        <!-- Messages Stream -->
+        <div class="message-stage">
+          <div id="read-progress-track" class="read-progress-track" aria-hidden="true">
+            <div id="read-progress-bar" class="read-progress-bar"></div>
+          </div>
+          <div id="message-scroll" class="message-scroll" role="log" aria-live="polite">
+            <div id="load-older-wrap" class="load-older-wrap hidden">
+              <button type="button" id="btn-load-older" class="btn btn-secondary btn-sm">이전 메시지 더 불러오기</button>
+            </div>
+            <div id="message-list" class="message-list"></div>
+          </div>
+          <div id="thread-nav" class="thread-nav hidden" aria-label="대화 빠른 이동">
+            <button type="button" id="btn-nav-prev" class="thread-nav-btn" title="이전 질문·응답 (Alt+↑)" aria-label="이전 대화로 이동">↑</button>
+            <button type="button" id="btn-nav-next" class="thread-nav-btn" title="다음 질문·응답 (Alt+↓)" aria-label="다음 대화로 이동">↓</button>
+          </div>
+          <button type="button" id="btn-jump-bottom" class="jump-bottom-pill hidden">새 메시지 보기 ↓</button>
+        </div>
+
+        <!-- Typing Indicator -->
+        <div id="typing-bar" class="typing-bar">
+          <div id="typing-inner" class="typing-inner hidden">
+            <span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span id="typing-text">Codex가 응답 중...</span>
+          </div>
+        </div>
+
+        <!-- Bottom Discord Composer -->
+        <form id="composer-form" class="composer-wrap">
+          <div id="queue-tray" class="queue-tray hidden" aria-label="채팅 대기열"></div>
+          <div id="draft"><div id="reply"></div></div>
+          <div id="composer-box" class="composer-box">
+            <div class="composer-top-strip">
+              <div class="composer-left-controls">
+                <div class="composer-modes">
+                  <button type="button" id="mode-codex" class="mode-chip active">AI에게 전송</button>
+                  <button type="button" id="mode-steer" class="mode-chip mode-steer-chip hidden">⚡ 실시간 개입</button>
+                  <button type="button" id="mode-note" class="mode-chip">채널 메모</button>
+                </div>
+                <button type="button" id="btn-auto-goal" class="mode-chip auto-goal-chip" aria-pressed="false" title="켜두면 /goal 없이 보낸 일반 메시지도 완료·독립 검증까지 자동으로 반복 실행합니다 (채널별 저장)">
+                  <span class="auto-goal-dot" aria-hidden="true"></span>
+                  <span>🎯 오토 GOAL</span>
+                  <strong class="auto-goal-state">OFF</strong>
+                </button>
+                <button type="button" id="btn-group-sync" class="mode-chip group-sync-chip hidden" aria-pressed="true" title="켜두면 단톡방처럼 각 모델이 다른 모델의 직전 발언을 자동으로 읽고 반응합니다 (클릭하여 끄면 독립 블라인드 비교)">
+                  <span class="group-sync-dot" aria-hidden="true"></span>
+                  <span>💬 단톡 공유</span>
+                  <strong class="group-sync-state">ON</strong>
+                </button>
+                <select id="steer-target-select" class="steer-target-select hidden" title="개입 대상 모델 선택"></select>
+                <div id="composer-model-chips" class="composer-model-chips"></div>
+              </div>
+              <span id="composer-hint" class="composer-hint">Enter 전송 · / 명령 · $ 스킬 · @ 멘션</span>
+            </div>
+            <div id="files" class="attach-tray hidden" aria-label="첨부 파일 목록"></div>
+            <div class="composer-input-row">
+              <button type="button" class="icon-btn attach-btn" id="attach" title="모든 파일 첨부 (클릭 · 드래그 · Ctrl/Cmd+V · 최대 256 MB)" aria-label="파일 첨부">
+                <span class="attach-plus" aria-hidden="true">＋</span>
+                <span id="attach-count-badge" class="attach-count-badge hidden">0</span>
+              </button>
+              <input hidden type="file" multiple id="upload">
+              <textarea
+                id="composer-input"
+                rows="1"
+                placeholder="#general 의 Codex에게 메시지 보내기..."
+                autocomplete="off"
+              ></textarea>
+              <button type="submit" id="btn-send" class="btn btn-primary send-btn">전송</button>
+            </div>
+          </div>
+        </form>
+
+        <!-- Drag & Drop File Overlay -->
+        <div id="dropzone-overlay" class="dropzone-overlay hidden" aria-hidden="true">
+          <div class="dropzone-card">
+            <div class="dropzone-icon">📥</div>
+            <div class="dropzone-title">여기에 파일을 놓아 첨부</div>
+            <div class="dropzone-sub">모든 파일 형식 지원 (이미지·APK·ZIP·PDF·코드·로그 등 · 최대 256 MB)</div>
+          </div>
+        </div>
+      </main>
+
+      <!-- Responsive Drawer Scrim -->
+      <div id="drawer-scrim" class="drawer-scrim hidden"></div>
+
+      <!-- 4. Right Member / Node / Channel Inspector Sidebar -->
+      <aside id="member-sidebar" class="member-sidebar" aria-label="참여자 및 채널 설정">
+        <div class="member-scroll">
+          <section class="member-group usage-sidebar-group" aria-label="계정 사용량 및 쿼터">
+            <div class="usage-sidebar-head">
+              <h3 class="member-group-title" style="margin:0">계정 사용량 · 쿼터</h3>
+              <div class="usage-sidebar-actions">
+                <button type="button" id="btn-sidebar-usage-refresh" class="usage-mini-icon-btn" title="실시간 쿼터 새로고침" aria-label="실시간 쿼터 새로고침">↻</button>
+                <button type="button" id="btn-sidebar-usage-open" class="link-btn">상세</button>
+              </div>
+            </div>
+            <div id="sidebar-usage-list" class="usage-sidebar-list"></div>
+          </section>
+          <section class="member-group"><h3 id="ai-title" class="member-group-title"></h3><div class="member-list" id="ai-list"></div></section>
+          <section class="member-group">
+            <h3 class="member-group-title">오케스트레이터</h3>
+            <div id="member-orchestrators" class="member-list"></div>
+          </section>
+
+          <section class="member-group">
+            <h3 class="member-group-title">실행 노드</h3>
+            <div id="member-nodes" class="member-list"></div>
+          </section>
+
+          <section class="member-group inspector-group">
+            <div class="inspector-head-row">
+              <h3 class="member-group-title" style="margin:0">현재 채널 설정</h3>
+              <button type="button" id="btn-ins-edit-models" class="link-btn">모델 선택</button>
+            </div>
+            <form id="inspector-form" class="inspector-form">
+              <label class="field">
+                <span>대상 노드</span>
+                <select id="ins-node">
+                  <option value="mac">MAC — macOS</option>
+                  <option value="win">WIN — Windows</option>
+                  <option value="linux">LNX — Linux</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>작업 경로 (cwd)</span>
+                <input id="ins-cwd" type="text" placeholder="/path/to/project" />
+              </label>
+              <div class="field">
+                <span>활성 모델</span>
+                <div id="ins-models-box" class="ins-models-box"></div>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Effort</span>
+                  <select id="ins-effort">
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
+                    <option value="ultra">ultra</option>
+                    <option value="persistent">persistent</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>승인 정책</span>
+                  <select id="ins-approval">
+                    <option value="on-request">필요 시 승인 요청</option>
+                    <option value="never">자동 승인 (묻지 않음)</option>
+                    <option value="untrusted">미신뢰 명령만 승인</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field">
+                <span>Codex Fast 모드</span>
+                <select id="ins-fast">
+                  <option value="default">표준 속도 (OFF)</option>
+                  <option value="fast">⏩ Fast 모드 (ON · 1.5–2x)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>오토 GOAL (끝까지 자동 검증)</span>
+                <select id="ins-auto-goal">
+                  <option value="off">꺼짐 (/goal 입력 시만 실행)</option>
+                  <option value="on">🎯 켜짐 (모든 메시지 자율 완료·독립 검증)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>그룹채팅 맥락 공유 (멀티 모델)</span>
+                <select id="ins-group-sync">
+                  <option value="on">💬 켜짐 (타 모델 직전 발언 자동 공유)</option>
+                  <option value="off">꺼짐 (독립 블라인드 비교)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>채널 주제</span>
+                <input id="ins-topic" type="text" placeholder="채널 설명" />
+              </label>
+              <div class="inspector-meta" title="클릭하여 복사">
+                <span>Thread ID:</span>
+                <code id="ins-thread-id" class="copyable-code">미생성</code>
+              </div>
+              <div class="inspector-actions">
+                <button type="submit" class="btn btn-primary btn-sm">설정 저장</button>
+                <button type="button" id="btn-delete-channel" class="btn btn-ghost-danger btn-sm">채널 삭제</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Modal Backdrop -->
+    <div id="modal-backdrop" class="modal-backdrop hidden"></div>
+
+    <!-- Modal: New Channel -->
+    <dialog id="modal-new-channel" class="modal-card hidden" aria-labelledby="new-ch-title">
+      <div class="modal-head">
+        <h3 id="new-ch-title">새 채널 만들기</h3>
+        <button type="button" class="icon-btn modal-close" data-close-modal>&times;</button>
+      </div>
+      <form id="new-channel-form" class="modal-body">
+        <label class="field">
+          <span>채널 이름</span>
+          <input id="new-ch-name" type="text" required placeholder="예: imo-qa, linux-deploy, model-compare" />
+        </label>
+        <label class="field">
+          <span>대상 Codex 노드</span>
+          <select id="new-ch-node">
+            <option value="mac">MAC — macOS</option>
+            <option value="win">WIN — Windows PC</option>
+            <option value="linux">LNX — Linux Server</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>작업 경로 (cwd)</span>
+          <input id="new-ch-cwd" type="text" placeholder="비워두면 노드 기본 경로 사용" />
+        </label>
+        <div class="field">
+          <span>모델 선택 (1개 이상 — 복수 선택 시 병렬 응답)</span>
+          <div id="new-ch-model-grid" class="new-ch-model-grid"></div>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>Effort</span>
+            <select id="new-ch-effort">
+              <option value="low">low</option>
+              <option value="medium" selected>medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+              <option value="ultra">ultra</option>
+              <option value="persistent">persistent</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>샌드박스 권한</span>
+            <select id="new-ch-sandbox">
+              <option value="workspace-write" selected>작업폴더 쓰기</option>
+              <option value="read-only">읽기 전용</option>
+              <option value="danger-full-access">전체 권한 (주의)</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>승인 정책</span>
+            <select id="new-ch-approval">
+              <option value="on-request" selected>필요 시 승인 요청</option>
+              <option value="never">자동 승인 (묻지 않음)</option>
+              <option value="untrusted">미신뢰 명령만 승인</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Codex Fast 모드</span>
+            <select id="new-ch-fast">
+              <option value="default" selected>표준 속도 (OFF)</option>
+              <option value="fast">⏩ Fast (ON · 1.5–2x)</option>
+            </select>
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal>취소</button>
+          <button type="submit" class="btn btn-primary">채널 생성</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Modal: Remote Node Setup & Node Config -->
+    <dialog id="modal-remote" class="modal-card modal-wide hidden" aria-labelledby="remote-title">
+      <div class="modal-head">
+        <h3 id="remote-title">원격 노드 연결 &amp; Tailscale 원격 접속</h3>
+        <button type="button" class="icon-btn modal-close" data-close-modal>&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="setup-block">
+          <div class="setup-block-head">
+            <strong>📱 외부 / 폰 / 다른 PC 브라우저 접속 (Tailscale)</strong>
+            <button type="button" class="btn btn-sm btn-secondary" data-copy-target="setup-ui-url">복사</button>
+          </div>
+          <pre id="setup-ui-url" class="code-box">불러오는 중...</pre>
+        </div>
+
+        <div class="setup-block">
+          <div class="setup-block-head">
+            <strong>🔌 MCP 클라이언트 원클릭 연결 (Claude · Codex · Cursor · Antigravity · Mixdog)</strong>
+            <button type="button" class="btn btn-sm btn-secondary" data-copy-target="setup-mcp-snippet">복사</button>
+          </div>
+          <div class="mcp-client-tabs" role="tablist" aria-label="MCP 클라이언트 선택">
+            <button type="button" class="popover-tab active" data-mcp-client="claudeDesktop">Claude Desktop</button>
+            <button type="button" class="popover-tab" data-mcp-client="claudeCode">Claude Code</button>
+            <button type="button" class="popover-tab" data-mcp-client="codexCli">Codex CLI</button>
+            <button type="button" class="popover-tab" data-mcp-client="cursor">Cursor</button>
+            <button type="button" class="popover-tab" data-mcp-client="antigravity">Antigravity</button>
+            <button type="button" class="popover-tab" data-mcp-client="mixdog">Mixdog</button>
+            <button type="button" class="popover-tab" data-mcp-client="npxDemo">Demo (npx)</button>
+          </div>
+          <pre id="setup-mcp-snippet" class="code-box">불러오는 중...</pre>
+        </div>
+
+        <div class="setup-block">
+          <div class="setup-block-head">
+            <strong>🪟 Windows PC 원격 노드 원클릭 실행 (PowerShell)</strong>
+            <button type="button" class="btn btn-sm btn-secondary" data-copy-target="setup-win-cmd">복사</button>
+          </div>
+          <pre id="setup-win-cmd" class="code-box">불러오는 중...</pre>
+        </div>
+
+        <div class="setup-block">
+          <div class="setup-block-head">
+            <strong>🐧 Linux Server 원격 노드 원클릭 실행 (Bash)</strong>
+            <button type="button" class="btn btn-sm btn-secondary" data-copy-target="setup-linux-cmd">복사</button>
+          </div>
+          <pre id="setup-linux-cmd" class="code-box">불러오는 중...</pre>
+        </div>
+
+        <div class="setup-block">
+          <div class="setup-block-head">
+            <strong>✨ 원격 PC에서 Antigravity(Gemini·Claude) 모델까지 같이 쓰려면</strong>
+          </div>
+          <pre class="code-box"># Windows PowerShell (설치 후 agy 1회 실행해 로그인):
+irm https://antigravity.google/cli/install.ps1 | iex
+
+# Linux Bash (설치 후 agy 1회 실행해 로그인):
+curl -fsSL https://antigravity.google/cli/install.sh | bash</pre>
+        </div>
+
+        <div class="setup-block">
+          <div class="setup-block-head">
+            <strong>⚙️ 노드 주소 / 기본 경로 설정</strong>
+          </div>
+          <div id="remote-node-cards" class="remote-node-cards"></div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Modal: Full-Screen Distraction-Free Reader -->
+    <dialog id="modal-reader" class="modal-card reader-dialog hidden" aria-labelledby="reader-title">
+      <header class="reader-head">
+        <div class="reader-author-wrap">
+          <div id="reader-avatar"></div>
+          <div class="reader-title-meta">
+            <div class="reader-title-row">
+              <h3 id="reader-title">집중 읽기</h3>
+              <span id="reader-badges"></span>
+            </div>
+            <div id="reader-sub" class="reader-sub"></div>
+          </div>
+        </div>
+        <div class="reader-tools">
+          <button type="button" id="btn-reader-toc" class="btn btn-ghost btn-sm hidden" title="목차 표시/숨김">목차</button>
+          <div class="reader-zoom-group" role="group" aria-label="읽기 글자 크기">
+            <button type="button" id="btn-reader-dec" class="reader-zoom-btn" title="글자 작게">A-</button>
+            <span id="reader-size-label" class="reader-size-label">15px</span>
+            <button type="button" id="btn-reader-inc" class="reader-zoom-btn" title="글자 크게">A+</button>
+          </div>
+          <button type="button" id="btn-reader-copy" class="btn btn-secondary btn-sm" title="마크다운 원문 복사">복사</button>
+          <button type="button" class="icon-btn modal-close" data-close-modal aria-label="집중 읽기 닫기">&times;</button>
+        </div>
+      </header>
+      <div id="reader-shell" class="reader-shell">
+        <aside id="reader-toc-pane" class="reader-toc-pane hidden" aria-label="문서 목차">
+          <div class="reader-toc-head">목차</div>
+          <nav id="reader-toc-list" class="reader-toc-list"></nav>
+        </aside>
+        <div id="reader-scroll" class="reader-scroll">
+          <div id="reader-activities" class="reader-activities"></div>
+          <article id="reader-body" class="msg-content reader-body"></article>
+          <div id="reader-footer" class="reader-footer"></div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Modal: Provider Usage & Quota Dashboard -->
+    <dialog id="modal-usage" class="modal-card modal-wide usage-modal hidden" aria-labelledby="usage-modal-title">
+      <div class="modal-head">
+        <div>
+          <h3 id="usage-modal-title">📊 모델 사용량 &amp; 계정 쿼터</h3>
+          <div id="usage-updated-at" class="attach-preview-meta">실시간 한도 불러오는 중...</div>
+        </div>
+        <div class="usage-modal-head-actions">
+          <button type="button" id="btn-usage-refresh" class="btn btn-secondary btn-sm">↻ 새로고침</button>
+          <button type="button" class="icon-btn modal-close" data-close-modal aria-label="닫기">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body usage-modal-body">
+        <section class="usage-section">
+          <div class="usage-section-head">
+            <h4>실시간 계정 잔여 쿼터 (Codex · Gemini · Claude)</h4>
+            <span class="usage-section-hint">잔여 30% 이하 주의 · 15% 이하 경고</span>
+          </div>
+          <div id="usage-quota-grid" class="usage-quota-grid"></div>
+        </section>
+
+        <section class="usage-section">
+          <div class="usage-section-head">
+            <h4>AgentCord 로컬 실행 통계</h4>
+            <div class="seg-group usage-range-tabs" role="tablist" aria-label="통계 기간">
+              <button type="button" class="seg-btn active" data-usage-range="today" role="tab" aria-selected="true">오늘</button>
+              <button type="button" class="seg-btn" data-usage-range="7d" role="tab" aria-selected="false">최근 7일</button>
+              <button type="button" class="seg-btn" data-usage-range="all" role="tab" aria-selected="false">전체</button>
+            </div>
+          </div>
+          <div id="usage-local-summary" class="usage-local-summary"></div>
+          <div id="usage-local-models" class="usage-model-list"></div>
+        </section>
+      </div>
+    </dialog>
+
+    <!-- Modal: Compressed Context Handoff -->
+    <dialog id="modal-handoff" class="modal-card modal-wide hidden" aria-labelledby="handoff-title">
+      <div class="modal-head">
+        <div>
+          <h3 id="handoff-title">📦 컨텍스트 압축 핸드오프</h3>
+          <div id="handoff-source-sub" class="attach-preview-meta"></div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal aria-label="닫기">&times;</button>
+      </div>
+      <form id="handoff-form" class="modal-body">
+        <div class="seg-group" role="group" aria-label="인계 대상 방식">
+          <button type="button" class="seg-btn active" data-handoff-dest="new">✨ 새 깨끗한 채널로 인계</button>
+          <button type="button" class="seg-btn" data-handoff-dest="existing">🔀 기존 채널로 넘기기</button>
+        </div>
+
+        <div id="handoff-new-fields" class="handoff-dest-section">
+          <div class="field-row">
+            <label class="field">
+              <span>새 채널 이름</span>
+              <input id="handoff-new-name" type="text" placeholder="예: tls-analysis-v2" />
+            </label>
+            <label class="field">
+              <span>대상 실행 노드</span>
+              <select id="handoff-node">
+                <option value="mac">MAC — macOS</option>
+                <option value="win">WIN — Windows PC</option>
+                <option value="linux">LNX — Linux Server</option>
+              </select>
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>대상 모델</span>
+              <select id="handoff-model"></select>
+            </label>
+            <label class="field">
+              <span>작업 경로 (cwd)</span>
+              <input id="handoff-cwd" type="text" placeholder="비워두면 노드 기본 경로 사용" />
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Effort</span>
+              <select id="handoff-effort">
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+                <option value="ultra">ultra</option>
+                <option value="persistent">persistent</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>오토 GOAL (자율 검증)</span>
+              <select id="handoff-autogoal">
+                <option value="inherit">원본 채널 설정 유지</option>
+                <option value="on">🎯 켜기 (ON)</option>
+                <option value="off">끄기 (OFF)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div id="handoff-existing-fields" class="handoff-dest-section hidden">
+          <label class="field">
+            <span>인계받을 기존 채널</span>
+            <select id="handoff-target-channel"></select>
+          </label>
+          <div class="handoff-hint-note">기존 채널에 이미 스레드가 열려 있어도 다음 턴(또는 즉시 실행 턴)의 모델 입력에 압축 컨텍스트가 자동 주입됩니다.</div>
+        </div>
+
+        <div class="field-row">
+          <label class="field">
+            <span>압축 방식</span>
+            <select id="handoff-mode">
+              <option value="ai">✨ AI 정밀 압축 (읽기 전용 · 실패 시 로컬 폴백)</option>
+              <option value="local">⚡ 빠른 로컬 요약 (토큰 0 · 즉시 생성)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>추가 인계 지시 (선택)</span>
+            <input id="handoff-instructions" type="text" placeholder="예: 게임 서버 TLS 종료 지점부터 바로 이어서 분석해줘" />
+          </label>
+        </div>
+
+        <div class="handoff-preview-block">
+          <div class="handoff-preview-head">
+            <div class="handoff-preview-meta">
+              <strong>압축 컨텍스트 미리보기 · 편집</strong>
+              <span id="handoff-stats-pill" class="handoff-stats-pill hidden"></span>
+            </div>
+            <button type="button" id="btn-handoff-preview" class="btn btn-secondary btn-sm">압축 미리보기 생성</button>
+          </div>
+          <textarea
+            id="handoff-summary"
+            class="handoff-summary-input"
+            rows="8"
+            placeholder="비워두고 바로 인계 버튼을 누르면 위 압축 방식으로 자동 생성해 넘깁니다. 먼저 내용을 검수·수정하려면 '압축 미리보기 생성'을 누르세요."
+          ></textarea>
+        </div>
+
+        <label class="handoff-autostart-row">
+          <input type="checkbox" id="handoff-autostart" />
+          <span>인계 직후 대상 채널에서 바로 이어서 실행 시작</span>
+        </label>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal>취소</button>
+          <button type="submit" id="btn-handoff-submit" class="btn btn-primary">📦 압축 후 타 세션으로 인계</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Modal: Text/Code Attachment Preview -->
+    <dialog id="modal-attach-preview" class="modal-card modal-wide hidden" aria-labelledby="attach-preview-title">
+      <div class="modal-head">
+        <div>
+          <h3 id="attach-preview-title">첨부 파일 미리보기</h3>
+          <div id="attach-preview-meta" class="attach-preview-meta"></div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal aria-label="미리보기 닫기">&times;</button>
+      </div>
+      <div class="modal-body attach-preview-body">
+        <pre id="attach-preview-code" class="attach-preview-code"></pre>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-attach-preview-remove" class="btn btn-danger btn-sm">이 첨부 제거</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-close-modal>닫기</button>
+      </div>
+    </dialog>
+
+    <!-- Full-Screen Image Lightbox (layers above chat and Focus Reader) -->
+    <div id="lightbox-overlay" class="lightbox-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="lightbox-caption">
+      <div class="lightbox-shell">
+        <header class="lightbox-head">
+          <div class="lightbox-meta-left">
+            <span id="lightbox-node-pill" class="md-img-node-pill">MAC</span>
+            <div class="lightbox-titles">
+              <div id="lightbox-caption" class="lightbox-caption">이미지 미리보기</div>
+              <div id="lightbox-sub" class="lightbox-sub"></div>
+            </div>
+          </div>
+          <div class="lightbox-actions">
+            <button type="button" id="btn-lightbox-copy" class="btn btn-secondary btn-sm" title="원본 경로 또는 URL 복사">경로 복사</button>
+            <a id="btn-lightbox-open" class="btn btn-secondary btn-sm" href="#" target="_blank" rel="noopener noreferrer" title="새 탭에서 원본 열기">새 탭</a>
+            <a id="btn-lightbox-download" class="btn btn-secondary btn-sm" href="#" download title="이미지 다운로드">다운로드</a>
+            <button type="button" id="btn-lightbox-close" class="icon-btn lightbox-close" aria-label="이미지 확대 닫기">&times;</button>
+          </div>
+        </header>
+        <div id="lightbox-stage" class="lightbox-stage">
+          <img id="lightbox-img" class="lightbox-img" alt="" referrerpolicy="no-referrer" />
+        </div>
+        <footer class="lightbox-foot">
+          <span id="lightbox-dims" class="lightbox-dims">클릭하여 원본 크기 확대/축소 · Esc 닫기</span>
+        </footer>
+      </div>
+    </div>
+
+    <div id="notify-container" class="notify-container" aria-live="polite"></div>
+    <div id="toast-container" class="toast-container"></div>
+    <div id="floating" class="panel" hidden></div>
+    <dialog id="switcher" class="panel"><input class="sidebar-search" placeholder="채널, 노드 또는 명령 검색" id="query"><div id="results"></div></dialog>
+    <div id="tip" hidden></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
