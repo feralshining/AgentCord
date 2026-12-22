@@ -566,6 +566,8 @@ body {
   flex-direction: column;
   min-width: 0;
   height: 100%;
+  container-type: inline-size;
+  container-name: chat-main;
 }
 
 .chat-header {
@@ -586,7 +588,7 @@ body {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 0%;
 }
 
 .hash-icon {
@@ -604,8 +606,9 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-width: 72px;
+  min-width: 36px;
   max-width: 170px;
+  flex: 0 1 auto;
 }
 
 .cwd-pill {
@@ -615,7 +618,9 @@ body {
   background: rgba(0, 0, 0, 0.22);
   padding: 2px 8px;
   border-radius: 4px;
-  max-width: 170px;
+  min-width: 0;
+  max-width: 160px;
+  flex: 0 2 auto;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -626,6 +631,8 @@ body {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  position: relative;
+  z-index: 2;
 }
 
 .hdr-select {
@@ -637,6 +644,8 @@ body {
   font-size: 12px;
   font-family: inherit;
   cursor: pointer;
+  max-width: 132px;
+  text-overflow: ellipsis;
 }
 
 .hdr-select:focus,
@@ -663,13 +672,16 @@ body {
 /* --- Multi-Model Picker Button & Popover --- */
 .model-picker-anchor {
   position: relative;
-  flex-shrink: 0;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .model-picker-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
   background: var(--bg-sidebar);
   border: 1px solid var(--border-strong);
   border-radius: 6px;
@@ -684,6 +696,8 @@ body {
 }
 
 #hdr-model-label {
+  min-width: 0;
+  flex: 1 1 auto;
   max-width: 132px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -699,6 +713,7 @@ body {
 .model-dots {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
 }
 
 .model-dot {
@@ -717,6 +732,7 @@ body {
 .caret {
   font-size: 10px;
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .model-popover {
@@ -2356,9 +2372,6 @@ body {
 
 @media (max-width: 1480px) {
   .cwd-pill {
-    display: none;
-  }
-  .app-shell:not(.members-collapsed):not(.zen-mode) .hdr-search {
     display: none;
   }
 }
@@ -4698,9 +4711,10 @@ body[data-fx='on'] .tag-streaming::before {
   border-color: #fbbf24;
 }
 
-@media (max-width: 1420px) {
-  .app-shell:not(.members-collapsed):not(.zen-mode) .hdr-auto-goal-pill {
-    display: none;
+@media (max-width: 1180px) {
+  .hdr-auto-goal-pill {
+    padding: 2px 6px;
+    font-size: 10px;
   }
 }
 
@@ -6941,4 +6955,73 @@ body[data-fx='on'] .tag-streaming::before {
   flex-wrap: wrap;
   gap: 5px;
   margin-bottom: 8px;
+}
+
+/* Header container-query responsive degradation: placed at the end of the stylesheet
+   so it always takes precedence over .hdr-auto-goal-pill / .hdr-fast-btn base rules
+   and adapts to actual .chat-main width regardless of sidebar or Zen Mode state. */
+@container chat-main (max-width: 1220px) {
+  .cwd-pill {
+    display: none;
+  }
+}
+
+@container chat-main (max-width: 1120px) {
+  .hdr-search {
+    display: none;
+  }
+}
+
+@container chat-main (max-width: 1000px) {
+  .chat-header {
+    padding: 0 10px;
+    gap: 8px;
+  }
+  .chat-header-left {
+    gap: 6px;
+  }
+  .chat-header-right {
+    gap: 4px;
+  }
+  .hdr-fast-btn {
+    padding: 0 7px;
+  }
+  .hdr-fast-btn span {
+    display: none;
+  }
+  .hdr-select {
+    padding: 4px 6px;
+    max-width: 112px;
+  }
+  .hdr-auto-goal-pill {
+    padding: 2px 6px;
+    font-size: 10px;
+  }
+}
+
+@container chat-main (max-width: 900px) {
+  /* Composer strip already displays the active glowing "🎯 오토 GOAL ON" pill & amber CTA */
+  .hdr-auto-goal-pill {
+    display: none;
+  }
+  #hdr-model-label {
+    max-width: 118px;
+  }
+}
+
+@container chat-main (max-width: 800px) {
+  .hdr-select {
+    max-width: 94px;
+    font-size: 11.5px;
+  }
+  #btn-export-md {
+    display: none;
+  }
+}
+
+@container chat-main (max-width: 680px) {
+  #hdr-sandbox,
+  #btn-zen-mode {
+    display: none;
+  }
 }
