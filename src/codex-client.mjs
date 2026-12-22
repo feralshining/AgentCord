@@ -96,7 +96,15 @@ function normalizeCodexWindow(win, slotName) {
 }
 
 export function normalizeCodexRateLimits(rateRes, accountRes = null, sourceNode = null) {
-  const rl = rateRes?.rateLimits || rateRes?.rateLimitsByLimitId?.codex || null;
+  const byId = rateRes?.rateLimitsByLimitId && typeof rateRes.rateLimitsByLimitId === 'object'
+    ? rateRes.rateLimitsByLimitId
+    : null;
+  const looksLikeBareRl = rateRes && typeof rateRes === 'object' && ('primary' in rateRes || 'secondary' in rateRes || 'limitId' in rateRes);
+  const rl =
+    rateRes?.rateLimits ||
+    byId?.codex ||
+    (byId ? Object.values(byId).find((v) => v && typeof v === 'object') : null) ||
+    (looksLikeBareRl ? rateRes : null);
   const windows = [];
   const p = normalizeCodexWindow(rl?.primary, 'primary');
   const s = normalizeCodexWindow(rl?.secondary, 'secondary');
@@ -105,9 +113,9 @@ export function normalizeCodexRateLimits(rateRes, accountRes = null, sourceNode 
   // Put shorter window (e.g. 5h) before longer window (weekly)
   windows.sort((a, b) => (a.windowMins || 999999) - (b.windowMins || 999999));
 
-  const account = accountRes?.account || null;
+  const account = accountRes?.account || accountRes || null;
   const planType = rl?.planType || account?.planType || null;
-  const resetCredits = Number(rateRes?.rateLimitResetCredits?.availableCount || 0);
+  const resetCredits = Number(rateRes?.rateLimitResetCredits?.availableCount ?? accountRes?.resetCredits ?? 0);
   const credits = rl?.credits || null;
 
   return {

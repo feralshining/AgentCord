@@ -2259,21 +2259,145 @@ function isLongReadableMessage(msg) {
   return content.length >= 420 || content.split('\n').length >= 10;
 }
 
+function normalizeUiTokenBucket(raw, { isAgy = false } = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawTotal = Math.max(0, Number(raw.totalTokens ?? raw.total_tokens ?? 0) || 0);
+  const rawInput = Math.max(0, Number(raw.inputTokens ?? raw.input_tokens ?? 0) || 0);
+  const output = Math.max(0, Number(raw.outputTokens ?? raw.output_tokens ?? 0) || 0);
+  const cached = Math.max(
+    0,
+    Number(raw.cachedTokens ?? raw.cachedInputTokens ?? raw.cacheReadTokens ?? raw.cache_read_tokens ?? 0) || 0
+  );
+  const reasoning = Math.max(
+    0,
+    Number(raw.reasoningTokens ?? raw.reasoningOutputTokens ?? raw.thinkingTokens ?? raw.thinking_tokens ?? 0) || 0
+  );
+  const isCacheExclusive =
+    raw.cacheExclusive === true ||
+    (isAgy && raw.cacheExclusive !== false && cached > 0 && rawTotal <= rawInput + output + 16);
+  const input = isCacheExclusive ? rawInput + cached : Math.max(rawInput, cached);
+  const uncachedInput = isCacheExclusive ? rawInput : Math.max(0, input - cached);
+  const total = isCacheExclusive ? input + output : Math.max(rawTotal, input + output);
+  return {
+    totalTokens: total,
+    inputTokens: input,
+    uncachedInputTokens: uncachedInput,
+    outputTokens: output,
+    cachedTokens: cached,
+    reasoningTokens: reasoning,
+    effectiveTokens: uncachedInput + output,
+    cacheExclusive: false,
+  };
+}
+
+function diffUiTokenBuckets(cur, prev) {
+  if (!cur) return null;
+  if (
+    prev &&
+    cur.totalTokens >= prev.totalTokens &&
+    cur.inputTokens >= prev.inputTokens &&
+    cur.outputTokens >= prev.outputTokens
+  ) {
+    const input = Math.max(0, cur.inputTokens - prev.inputTokens);
+    const cached = Math.min(input, Math.max(0, cur.cachedTokens - prev.cachedTokens));
+    const uncachedInput = Math.max(0, input - cached);
+    const output = Math.max(0, cur.outputTokens - prev.outputTokens);
+    const total = Math.max(input + output, cur.totalTokens - prev.totalTokens);
+    const reasoning = Math.max(0, cur.reasoningTokens - prev.reasoningTokens);
+    return {
+      totalTokens: total,
+      inputTokens: input,
+      uncachedInputTokens: uncachedInput,
+      outputTokens: output,
+      cachedTokens: cached,
+      reasoningTokens: reasoning,
+      effectiveTokens: uncachedInput + output,
+      cacheExclusive: false,
+    };
+  }
+  return { ...cur, cacheExclusive: false };
+}
+
+function resolveMessageTokenDisplay(msg) {
+  const tu = msg?.tokenUsage;
+  if (!tu || typeof tu !== 'object') return null;
+  const isAgy = msg.authorKind === 'agy' || isAgyModel(msg.model);
+  const cum = tu.total ? normalizeUiTokenBucket(tu.total, { isAgy }) : null;
+  const last = tu.last ? normalizeUiTokenBucket(tu.last, { isAgy }) : null;
+
+  let turn = tu.turn ? normalizeUiTokenBucket(tu.turn, { isAgy }) : null;
+  let isFallbackCtx = false;
+
+  if (!turn && cum) {
+    // Reconstruct per-turn delta for legacy messages stored before `tokenUsage.turn` existed.
+    const list = state.messagesByChannel.get(msg.channelId) || [];
+    let prevCum = null;
+    let prevThreadId = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const cand = list[i];
+      if (cand.id === msg.id) continue;
+      if (cand.seq != null && msg.seq != null && cand.seq >= msg.seq) continue;
+      if (cand.authorKind !== msg.authorKind) continue;
+      if ((cand.model || '') !== (msg.model || '')) continue;
+      if (cand.tokenUsage?.total) {
+        prevCum = normalizeUiTokenBucket(cand.tokenUsage.total, { isAgy });
+        prevThreadId = cand.tokenUsage.threadId || null;
+        break;
+      }
+    }
+    const curThreadId = tu.threadId || null;
+    const sameThread = !prevCum || !curThreadId || !prevThreadId || curThreadId === prevThreadId;
+    if (prevCum && sameThread && cum.totalTokens >= prevCum.totalTokens) {
+      turn = diffUiTokenBuckets(cum, prevCum);
+    } else if (!prevCum && last && cum.totalTokens > Math.max(last.totalTokens * 12, 2_000_000)) {
+      // Earliest visible message in a paginated long thread: avoid falsely showing cumulative 500M as 1 turn!
+      isFallbackCtx = true;
+      turn = last;
+    } else {
+      turn = cum;
+    }
+  } else if (!turn && last) {
+    turn = last;
+  }
+
+  if (!turn || turn.totalTokens <= 0) return null;
+
+  const cachePct = turn.inputTokens > 0 ? Math.min(100, Math.round((turn.cachedTokens / turn.inputTokens) * 100)) : 0;
+  const label = isFallbackCtx
+    ? `ctx ${fmtTokensCompact(turn.totalTokens)}`
+    : `${fmtTokensCompact(turn.totalTokens)} tok`;
+
+  const tipParts = [
+    `${isFallbackCtx ? '최종 컨텍스트' : '이번 턴'}: ${turn.totalTokens.toLocaleString()} tok`,
+  ];
+  if (turn.effectiveTokens > 0 && turn.cachedTokens > 0) {
+    tipParts.push(`실사용 ${fmtTokensCompact(turn.effectiveTokens)} · 캐시 ${cachePct}%`);
+  }
+  if (!isFallbackCtx && last?.totalTokens) {
+    tipParts.push(`컨텍스트 ${fmtTokensCompact(last.totalTokens)}`);
+  }
+  if (cum?.totalTokens && cum.totalTokens > turn.totalTokens) {
+    tipParts.push(`스레드 누적 ${fmtTokensCompact(cum.totalTokens)}`);
+  }
+
+  return { label, title: tipParts.join(' · '), turn, cum };
+}
+
 function renderFooterHtml(msg, { includeReadPill = true } = {}) {
-  const parts = [];
-  if (msg.durationMs) parts.push(`소요 ${fmtDuration(msg.durationMs)}`);
+  const beforeTok = [];
+  if (msg.durationMs) beforeTok.push(`소요 ${fmtDuration(msg.durationMs)}`);
   if (msg.activities?.length) {
     const cmdCnt = msg.activities.filter((a) => a.kind === 'command').length;
     const fileCnt = msg.activities.filter((a) => a.kind === 'fileChange').length;
-    if (cmdCnt) parts.push(`명령 ${cmdCnt}회`);
-    if (fileCnt) parts.push(`파일 변경 ${fileCnt}건`);
+    if (cmdCnt) beforeTok.push(`명령 ${cmdCnt}회`);
+    if (fileCnt) beforeTok.push(`파일 변경 ${fileCnt}건`);
   }
-  const totalTok = msg.tokenUsage?.total?.totalTokens || msg.tokenUsage?.last?.totalTokens;
-  if (totalTok) parts.push(`${(totalTok / 1000).toFixed(1)}k tok`);
+  const tokInfo = resolveMessageTokenDisplay(msg);
+  const afterTok = [];
   const longReadable = isLongReadableMessage(msg);
   if (longReadable) {
     const { mins } = estimateReadingMeta(msg.content);
-    parts.push(`약 ${mins}분 읽기`);
+    afterTok.push(`약 ${mins}분 읽기`);
   }
   const fastPill =
     msg.serviceTier === 'fast'
@@ -2283,8 +2407,13 @@ function renderFooterHtml(msg, { includeReadPill = true } = {}) {
     includeReadPill && longReadable
       ? `<button type="button" class="msg-read-pill" data-msg-read="${esc(msg.id)}" title="집중 읽기 모달로 크게 보기">📖 집중 읽기</button>`
       : '';
-  if (!parts.length && !readBtn && !fastPill) return '';
-  return `<div class="msg-footer">${parts.length ? `<span>${esc(parts.join(' · '))}</span>` : ''}${fastPill}${readBtn}</div>`;
+  if (!beforeTok.length && !tokInfo && !afterTok.length && !readBtn && !fastPill) return '';
+  const segments = [];
+  if (beforeTok.length) segments.push(esc(beforeTok.join(' · ')));
+  if (tokInfo) segments.push(`<span class="msg-tok-stat" title="${esc(tokInfo.title)}">${esc(tokInfo.label)}</span>`);
+  if (afterTok.length) segments.push(esc(afterTok.join(' · ')));
+  const metaHtml = segments.length ? `<span>${segments.join(' · ')}</span>` : '';
+  return `<div class="msg-footer">${metaHtml}${fastPill}${readBtn}</div>`;
 }
 
 function getMessageMediaContext(msg) {
@@ -4076,7 +4205,16 @@ function handleWsEvent({ type, data }) {
     } else {
       renderAll();
     }
-    if (!state.usage || !state.usage.providers) {
+    const localMidnight = (() => {
+      const d = new Date();
+      d.setHours(0, 0, 0, 0);
+      return d.getTime();
+    })();
+    const bootTzMismatch =
+      state.usageRange === 'today' &&
+      state.usage?.local?.sinceMs != null &&
+      Math.abs(Number(state.usage.local.sinceMs) - localMidnight) > 60_000;
+    if (!state.usage || !state.usage.providers || bootTzMismatch) {
       fetchUsage({ force: false, silent: true });
     }
     return;
@@ -4243,7 +4381,16 @@ function handleWsEvent({ type, data }) {
   }
 
   if (type === 'usage:update' && data) {
-    if (isUsageModalOpen() && state.usageRange !== 'today') {
+    const localMidnight = (() => {
+      const d = new Date();
+      d.setHours(0, 0, 0, 0);
+      return d.getTime();
+    })();
+    const tzMismatch =
+      state.usageRange === 'today' &&
+      data.local?.sinceMs != null &&
+      Math.abs(Number(data.local.sinceMs) - localMidnight) > 60_000;
+    if ((isUsageModalOpen() && state.usageRange !== 'today') || tzMismatch) {
       state.usage = {
         ...(state.usage || {}),
         fetchedAt: data.fetchedAt,
@@ -4703,7 +4850,10 @@ async function fetchUsage({ force = false, range = state.usageRange, silent = fa
   state.usageRange = cleanRange;
   setUsageSpinning(true);
   try {
-    const qs = new URLSearchParams({ range: cleanRange });
+    const qs = new URLSearchParams({
+      range: cleanRange,
+      tzOffsetMin: String(new Date().getTimezoneOffset()),
+    });
     if (force) qs.set('refresh', '1');
     const snap = await api(`/api/usage?${qs.toString()}`);
     state.usage = snap;
@@ -4718,6 +4868,37 @@ async function fetchUsage({ force = false, range = state.usageRange, silent = fa
   } finally {
     setUsageSpinning(false);
   }
+}
+
+let usageFreshnessTimer = null;
+function startUsageFreshnessLoop() {
+  if (usageFreshnessTimer) return;
+  const checkFreshness = ({ fromVisibility = false } = {}) => {
+    if (document.hidden || state.usageLoading) return;
+    const snap = state.usage;
+    const now = Date.now();
+    if (!snap || !snap.providers) {
+      fetchUsage({ force: false, silent: true });
+      return;
+    }
+    // Always re-render live countdowns so reset times tick down smoothly
+    renderUsageSidebar();
+    if (isUsageModalOpen()) renderUsageModal();
+
+    const ageMs = now - Number(snap.fetchedAt || 0);
+    const anyResetPassed = Object.values(snap.providers || {}).some((p) =>
+      (p?.windows || []).some((w) => Number(w?.resetsAt) > 0 && Number(w.resetsAt) <= now && Number(snap.fetchedAt || 0) < Number(w.resetsAt))
+    );
+    const threshold = fromVisibility ? 30_000 : 60_000;
+    if (anyResetPassed || ageMs >= threshold) {
+      fetchUsage({ force: true, range: state.usageRange, silent: true });
+    }
+  };
+
+  usageFreshnessTimer = setInterval(() => checkFreshness({ fromVisibility: false }), 30_000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) checkFreshness({ fromVisibility: true });
+  });
 }
 
 function renderUsageSidebar() {
@@ -4848,7 +5029,7 @@ function renderUsageModal() {
                   <div class="usage-win-head">
                     <span class="usage-win-label">${esc(w.label)} 한도</span>
                     <span class="usage-win-nums">
-                      <strong class="usage-win-rem ${tone}">잔여 ${rem}%</strong>
+                      <strong class="usage-win-rem ${tone}">${rem === 0 ? '소진 (0%)' : `잔여 ${rem}%`}</strong>
                       <small>사용 ${used}%</small>
                     </span>
                   </div>
@@ -4910,15 +5091,28 @@ function renderUsageModal() {
   if (sumEl) {
     sumEl.innerHTML = summaryItems
       .map((item) => {
-        const d = item.data || { turns: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, avgDurationMs: 0 };
-        const cacheDenom = d.cachedTokens > d.inputTokens ? d.inputTokens + d.cachedTokens : d.inputTokens;
-        const cachePct = cacheDenom > 0 ? Math.min(100, Math.round((d.cachedTokens / cacheDenom) * 100)) : 0;
+        const d = item.data || {
+          turns: 0,
+          totalTokens: 0,
+          inputTokens: 0,
+          uncachedInputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          effectiveTokens: 0,
+          avgDurationMs: 0,
+        };
+        const cachePct = d.inputTokens > 0 ? Math.min(100, Math.round((d.cachedTokens / d.inputTokens) * 100)) : 0;
+        const eff = d.effectiveTokens ?? Math.max(0, (d.totalTokens || 0) - (d.cachedTokens || 0));
         const subMeta =
           d.turns > 0
-            ? `${d.turns}턴${cachePct > 0 ? ` · 캐시 ${cachePct}%` : ''}${d.avgDurationMs > 0 ? ` · 평균 ${fmtDuration(d.avgDurationMs)}` : ''}`
+            ? `${d.turns}턴${eff > 0 && d.cachedTokens > 0 ? ` · 실사용 ${fmtTokensCompact(eff)}` : ''}${cachePct > 0 ? ` · 캐시 ${cachePct}%` : ''}${d.avgDurationMs > 0 ? ` · 평균 ${fmtDuration(d.avgDurationMs)}` : ''}`
+            : '실행 기록 없음';
+        const tip =
+          d.turns > 0
+            ? `총 ${Number(d.totalTokens || 0).toLocaleString()} tok (신규 입력 ${Number(d.uncachedInputTokens || 0).toLocaleString()} + 캐시 ${Number(d.cachedTokens || 0).toLocaleString()} + 출력 ${Number(d.outputTokens || 0).toLocaleString()})`
             : '실행 기록 없음';
         return `
-          <div class="usage-stat-tile ${item.cls}">
+          <div class="usage-stat-tile ${item.cls}" title="${esc(tip)}">
             <div class="usage-stat-head">
               ${item.icon ? `<img src="${esc(item.icon)}" alt="" width="13" height="13" />` : ''}
               <span>${esc(item.label)}</span>
@@ -4942,10 +5136,11 @@ function renderUsageModal() {
         .map((m) => {
           const sharePct = Math.max(2, Math.round(((m.totalTokens || 0) / maxTok) * 100));
           const pCls = m.provider === 'claude' ? 'provider-claude' : m.provider === 'gemini' ? 'provider-gemini' : 'provider-codex';
-          const cacheDenom = m.cachedTokens > m.inputTokens ? m.inputTokens + m.cachedTokens : m.inputTokens;
-          const cachePct = cacheDenom > 0 ? Math.min(100, Math.round((m.cachedTokens / cacheDenom) * 100)) : 0;
+          const cachePct = m.inputTokens > 0 ? Math.min(100, Math.round((m.cachedTokens / m.inputTokens) * 100)) : 0;
+          const eff = m.effectiveTokens ?? Math.max(0, (m.totalTokens || 0) - (m.cachedTokens || 0));
+          const rowTip = `총 ${Number(m.totalTokens || 0).toLocaleString()} tok · 실사용 ${Number(eff || 0).toLocaleString()} (신규 입력 ${Number(m.uncachedInputTokens || 0).toLocaleString()} + 출력 ${Number(m.outputTokens || 0).toLocaleString()}) · 캐시 ${Number(m.cachedTokens || 0).toLocaleString()}`;
           return `
-            <div class="usage-model-row">
+            <div class="usage-model-row" title="${esc(rowTip)}">
               <div class="usage-model-main">
                 <div class="usage-model-title">
                   ${renderMiniBrandIconHtml(m.model)}
@@ -4955,6 +5150,7 @@ function renderUsageModal() {
                 <div class="usage-model-metrics">
                   <strong>${esc(fmtTokensCompact(m.totalTokens))} tok</strong>
                   <span>${m.turns}턴</span>
+                  ${eff > 0 && m.cachedTokens > 0 ? `<span>실사용 ${esc(fmtTokensCompact(eff))}</span>` : ''}
                   ${cachePct > 0 ? `<span>캐시 ${cachePct}%</span>` : ''}
                   ${m.avgDurationMs > 0 ? `<span>평균 ${esc(fmtDuration(m.avgDurationMs))}</span>` : ''}
                 </div>
@@ -6036,18 +6232,46 @@ ${id ? `<p class="profile-meta-lines"><code>${esc(id)}</code><br>${esc(modelBran
   if (ch) profileStats(ch.id, id, m.authorKind, $('profile-stats')).catch((err) => toast(err.message, true));
 }
 async function profileStats(channelId, id, kind, slot) {
-  let count = 0,
-    tokens = 0,
-    page = historyList(),
+  const collected = [];
+  let page = historyList(),
     more = state.hasMoreByChannel.get(channelId);
+  const summarize = () => {
+    const ordered = [...collected].sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    let tokens = 0;
+    let prevCum = null;
+    let prevThreadId = null;
+    for (const r of ordered) {
+      const tu = r.tokenUsage;
+      if (!tu) continue;
+      const isAgy = r.authorKind === 'agy' || isAgyModel(r.model);
+      const cum = tu.total ? normalizeUiTokenBucket(tu.total, { isAgy }) : null;
+      const curThreadId = tu.threadId || null;
+      if (tu.turn) {
+        tokens += normalizeUiTokenBucket(tu.turn, { isAgy })?.totalTokens || 0;
+        if (cum) {
+          prevCum = cum;
+          prevThreadId = curThreadId;
+        }
+      } else if (cum) {
+        const sameThread = !prevCum || !curThreadId || !prevThreadId || curThreadId === prevThreadId;
+        const delta = sameThread ? diffUiTokenBuckets(cum, prevCum) : cum;
+        tokens += delta?.totalTokens || 0;
+        prevCum = cum;
+        prevThreadId = curThreadId;
+      } else if (tu.last) {
+        tokens += normalizeUiTokenBucket(tu.last, { isAgy })?.totalTokens || 0;
+      }
+    }
+    return { count: ordered.length, tokens };
+  };
   while (slot.isConnected && !panel.hidden && channelId === state.activeChannelId) {
     for (const r of page) {
       if (id ? r.model !== id : r.authorKind !== kind) continue;
-      count++;
-      tokens += r.tokenUsage?.last?.totalTokens ?? r.tokenUsage?.total?.totalTokens ?? 0;
+      collected.push(r);
     }
+    const { count, tokens } = summarize();
     slot.textContent =
-      '현재 채널 · 메시지 ' + count + '개 · ' + tokens.toLocaleString() + ' 토큰' + (more ? ' (집계 중)' : '');
+      '현재 채널 · 메시지 ' + count + '개 · ' + fmtTokensCompact(tokens) + ' 토큰' + (more ? ' (집계 중)' : '');
     if (!more || !page.length) return;
     const result = await api(
       '/api/channels/' + encodeURIComponent(channelId) + '/messages?limit=300&beforeSeq=' + page[0].seq
@@ -7786,3 +8010,4 @@ document.querySelector('.node-rail').onmouseout = () => ($('tip').hidden = true)
 applyReadingPreferences();
 bindEvents();
 connectWs();
+startUsageFreshnessLoop();

@@ -87,53 +87,6 @@ if (args[0] === 'models') {
   process.exit(0);
 }
 
-if (args[0] === 'usage') {
-  const in5h = new Date(Date.now() + 4 * 3600_000 + 48 * 60_000).toISOString();
-  const in5d = new Date(Date.now() + 5 * 86400_000 + 2 * 3600_000).toISOString();
-  const in2d = new Date(Date.now() + 2 * 86400_000 + 6 * 3600_000).toISOString();
-  if (args.includes('--json')) {
-    process.stdout.write(
-      JSON.stringify({
-        response: '',
-        command: {
-          name: 'usage',
-          data: {
-            description: 'Antigravity model quota summary',
-            groups: [
-              {
-                name: 'Gemini Models',
-                description: 'Gemini 2.5 Pro / Flash / Flash Lite',
-                buckets: [
-                  { id: 'gemini-5h', name: 'Five hour', window: '5h', remaining_fraction: 0.94, reset_time: in5h },
-                  { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.26, reset_time: in5d },
-                ],
-              },
-              {
-                name: 'Claude and GPT models',
-                description: 'Claude Opus 4.6 / Sonnet 4.6 / Haiku 4.5',
-                buckets: [
-                  { id: '3p-5h', name: 'Five hour', window: '5h', remaining_fraction: 0.82, reset_time: in5h },
-                  { id: '3p-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.14, reset_time: in2d },
-                ],
-              },
-            ],
-          },
-        },
-      }) + '\n'
-    );
-  } else {
-    process.stdout.write(
-      [
-        `Gemini Models\tFive hour\t94%\t${in5h}`,
-        `Gemini Models\tWeekly\t26%\t${in5d}`,
-        `Claude and GPT models\tFive hour\t82%\t${in5h}`,
-        `Claude and GPT models\tWeekly\t14%\t${in2d}`,
-      ].join('\n') + '\n'
-    );
-  }
-  process.exit(0);
-}
-
 function getFlag(name, fallback = '') {
   const idx = args.indexOf(name);
   return idx >= 0 && args[idx + 1] ? args[idx + 1] : fallback;
@@ -201,6 +154,13 @@ rl.on('line', (line) => {
       text_delta: reply.slice(0, 20),
     },
   });
+  const cumUsage = {
+    input_tokens: 1200 * turnCount,
+    output_tokens: 45 * turnCount,
+    thinking_tokens: 15 * turnCount,
+    cache_read_tokens: 800 * turnCount,
+    total_tokens: 1245 * turnCount,
+  };
   emit({
     event: 'step_update',
     step_update: {
@@ -210,7 +170,7 @@ rl.on('line', (line) => {
       step_type: 'agent_response',
       text_delta: reply.slice(20),
       duration_seconds: 0.12,
-      usage: { input_tokens: 1200, output_tokens: 45, thinking_tokens: 15, cache_read_tokens: 800, total_tokens: 1245 },
+      usage: cumUsage,
     },
   });
   emit({
@@ -221,7 +181,7 @@ rl.on('line', (line) => {
       response: reply,
       duration_seconds: 0.15,
       num_turns: turnCount,
-      usage: { input_tokens: 1200, output_tokens: 45, thinking_tokens: 15, cache_read_tokens: 800, total_tokens: 1245 },
+      usage: cumUsage,
     },
   });
 });

@@ -169,6 +169,32 @@ export function parseAgyUsageOutput(rawOrObj) {
   }
 
   const out = { gemini: null, claude: null, description: null };
+
+  // Pre-parse optional TSV summary (`obj.response` or raw text) so Proto3-omitted zero fields (0% remaining) can be recovered accurately.
+  const tsvText = (typeof obj?.response === 'string' && obj.response) || rawText || '';
+  const tsvLookup = new Map();
+  if (tsvText) {
+    const cleanedTsv = String(tsvText)
+      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+      .replace(/[^\n]*\r/g, '');
+    for (const line of cleanedTsv.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const cols = trimmed.split('\t').map((c) => c.trim());
+      if (cols.length < 3) continue;
+      const [gName, metric, pctStr, resetStr] = cols;
+      const key = /claude/i.test(gName) ? 'claude' : /gemini/i.test(gName) ? 'gemini' : null;
+      if (!key) continue;
+      const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(pctStr || '');
+      if (!pctMatch) continue;
+      const meta = normalizeAgyWindowLabel('', metric);
+      tsvLookup.set(`${key}:${meta.id}`, {
+        remainingPercent: Math.max(0, Math.min(100, Math.round(Number(pctMatch[1])))),
+        resetsAt: parseIsoMs(resetStr),
+      });
+    }
+  }
+
   const groups = obj?.command?.data?.groups;
   if (Array.isArray(groups) && groups.length > 0) {
     out.description = obj?.command?.data?.description || null;
@@ -179,8 +205,20 @@ export function parseAgyUsageOutput(rawOrObj) {
       const windows = (Array.isArray(g.buckets) ? g.buckets : [])
         .map((b) => {
           const meta = normalizeAgyWindowLabel(b.window, b.name);
-          const frac = Number(b.remaining_fraction);
-          const remainingPercent = Number.isFinite(frac) ? Math.max(0, Math.min(100, Math.round(frac * 100))) : null;
+          const tsvFallback = tsvLookup.get(`${key}:${meta.id}`) || null;
+          let remainingPercent = null;
+          if (b.remaining_fraction !== undefined && b.remaining_fraction !== null && b.remaining_fraction !== '') {
+            const frac = Number(b.remaining_fraction);
+            if (Number.isFinite(frac)) {
+              const pct = frac > 1 && frac <= 100 ? frac : frac * 100;
+              remainingPercent = Math.max(0, Math.min(100, Math.round(pct)));
+            }
+          } else if (tsvFallback) {
+            remainingPercent = tsvFallback.remainingPercent;
+          } else if (b.id || b.window || b.name) {
+            // Proto3 JSON omits numeric zero fields (remaining_fraction: 0 => exhausted 0%)
+            remainingPercent = 0;
+          }
           const usedPercent = remainingPercent != null ? Math.max(0, 100 - remainingPercent) : null;
           return {
             id: meta.id,
@@ -189,7 +227,7 @@ export function parseAgyUsageOutput(rawOrObj) {
             bucketId: b.id || null,
             remainingPercent,
             usedPercent,
-            resetsAt: parseIsoMs(b.reset_time),
+            resetsAt: parseIsoMs(b.reset_time) ?? tsvFallback?.resetsAt ?? null,
             description: b.description || null,
           };
         })

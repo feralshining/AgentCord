@@ -7,7 +7,7 @@ import {
   isAgyModelId,
   resolveAgyModelSlug,
 } from './antigravity-client.mjs';
-import { CodexNodeClient } from './codex-client.mjs';
+import { CodexNodeClient, normalizeCodexRateLimits } from './codex-client.mjs';
 import {
   buildCheckpointCallout,
   buildDeterministicHandoffSummary,
@@ -43,7 +43,7 @@ import {
   RELAY_DONE_MARKER,
 } from './commands.mjs';
 import { sanitizeConfigForClient, saveConfig } from './config.mjs';
-import { normalizeModels, normalizeServiceTier } from './store.mjs';
+import { computeTokenDelta, normalizeModels, normalizeServiceTier, normalizeTokenBucket } from './store.mjs';
 
 function normalizeAuthor(authorKind, authorName) {
   const kind = (authorKind || 'owner').toLowerCase();
@@ -174,16 +174,22 @@ function resolveCodexServiceTier(requestedTier, nodeModels, modelId) {
   return 'priority';
 }
 
-function normalizeAgyUsage(usage) {
+function normalizeAgyUsage(usage, { threadId = null, baseline = null } = {}) {
   if (!usage || typeof usage !== 'object') return null;
+  const rawTotal = {
+    totalTokens: Number(usage.total_tokens || 0),
+    inputTokens: Number(usage.input_tokens || 0),
+    outputTokens: Number(usage.output_tokens || 0),
+    thinkingTokens: Number(usage.thinking_tokens || 0),
+    cacheReadTokens: Number(usage.cache_read_tokens || 0),
+    cacheExclusive: true,
+  };
+  const normalizedCur = normalizeTokenBucket(rawTotal, { isAgy: true });
+  const turn = computeTokenDelta(normalizedCur, baseline);
   return {
-    total: {
-      totalTokens: Number(usage.total_tokens || 0),
-      inputTokens: Number(usage.input_tokens || 0),
-      outputTokens: Number(usage.output_tokens || 0),
-      thinkingTokens: Number(usage.thinking_tokens || 0),
-      cacheReadTokens: Number(usage.cache_read_tokens || 0),
-    },
+    threadId: threadId || null,
+    total: rawTotal,
+    turn,
   };
 }
 
@@ -237,7 +243,10 @@ export class HubEngine extends EventEmitter {
     this.drainTimers = new Map(); // channelId -> timeout handle
     this.usageCache = { fetchedAt: 0, providers: null };
     this._usageInFlight = null;
+    this._usageInFlightStartedAt = 0;
     this._usageRefreshTimer = null;
+    this._usageRefreshForce = false;
+    this._usageRefreshDueAt = 0;
     this._stopped = false;
 
     this.store.recoverStaleStreamingMessages();
@@ -337,8 +346,8 @@ export class HubEngine extends EventEmitter {
           // Remote node came online -> probe remote agy models automatically
           agyClient.refresh().catch(() => {});
         }
-        if (summary.status === 'online' && !this.usageCache.providers?.codex?.available) {
-          this._scheduleUsageRefresh(1500, { force: true });
+        if (summary.status === 'online' && (!this.usageCache.providers?.codex?.available || Date.now() - this.usageCache.fetchedAt > 15_000)) {
+          this._scheduleUsageRefresh(1200, { force: true });
         }
         this._broadcast('node:status', this._buildNodeSummary(id));
       });
@@ -348,8 +357,8 @@ export class HubEngine extends EventEmitter {
       agyClient.on('status', (agySum) => {
         if (agySum?.status === 'online') {
           const p = this.usageCache.providers;
-          if (!p?.gemini?.available || !p?.claude?.available) {
-            this._scheduleUsageRefresh(1200, { force: true });
+          if (!p?.gemini?.available || !p?.claude?.available || Date.now() - this.usageCache.fetchedAt > 15_000) {
+            this._scheduleUsageRefresh(1000, { force: true });
           }
         }
         this._broadcast('node:status', this._buildNodeSummary(id));
@@ -524,17 +533,29 @@ export class HubEngine extends EventEmitter {
 
   _scheduleUsageRefresh(delayMs = 2000, { force = false } = {}) {
     if (this._stopped) return;
-    if (this._usageRefreshTimer) return;
+    const targetDue = Date.now() + Math.max(0, Number(delayMs) || 0);
+    if (force) this._usageRefreshForce = true;
+    if (this._usageRefreshTimer) {
+      if (targetDue < this._usageRefreshDueAt - 100) {
+        clearTimeout(this._usageRefreshTimer);
+        this._usageRefreshTimer = null;
+      } else {
+        return;
+      }
+    }
+    this._usageRefreshDueAt = targetDue;
     this._usageRefreshTimer = setTimeout(() => {
+      const shouldForce = this._usageRefreshForce || Date.now() - this.usageCache.fetchedAt > 15_000;
       this._usageRefreshTimer = null;
+      this._usageRefreshForce = false;
+      this._usageRefreshDueAt = 0;
       if (this._stopped) return;
-      const shouldForce = force || Date.now() - this.usageCache.fetchedAt > 15_000;
       this.getUsageSnapshot({ force: shouldForce, range: 'today' })
         .then((snap) => {
           if (!this._stopped) this._broadcast('usage:update', snap);
         })
         .catch(() => {});
-    }, delayMs);
+    }, Math.max(0, targetDue - Date.now()));
     this._usageRefreshTimer.unref?.();
   }
 
@@ -645,31 +666,55 @@ export class HubEngine extends EventEmitter {
     return { codex, gemini, claude };
   }
 
-  async getUsageSnapshot({ force = false, range = 'today' } = {}) {
+  async getUsageSnapshot({ force = false, range = 'today', tzOffsetMin = null } = {}) {
     const cleanRange = range === '7d' || range === 'all' ? range : 'today';
     const CACHE_TTL_MS = 45_000;
-    const stale = !this.usageCache.providers || Date.now() - this.usageCache.fetchedAt > CACHE_TTL_MS;
+    const requestedAt = Date.now();
+    const stale = !this.usageCache.providers || requestedAt - this.usageCache.fetchedAt > CACHE_TTL_MS;
+
+    const runFreshFetch = () => {
+      this._usageInFlightStartedAt = Date.now();
+      const p = this._fetchAllProviderUsage()
+        .then((providers) => {
+          this.usageCache = { fetchedAt: Date.now(), providers };
+          return providers;
+        })
+        .finally(() => {
+          if (this._usageInFlight === p) {
+            this._usageInFlight = null;
+            this._usageInFlightStartedAt = 0;
+          }
+        });
+      this._usageInFlight = p;
+      return p;
+    };
 
     if (force || stale) {
-      if (!this._usageInFlight) {
-        this._usageInFlight = this._fetchAllProviderUsage()
-          .then((providers) => {
-            this.usageCache = { fetchedAt: Date.now(), providers };
-            return providers;
-          })
-          .finally(() => {
-            this._usageInFlight = null;
-          });
+      if (this._usageInFlight) {
+        const startedBeforeForce = force && this._usageInFlightStartedAt < requestedAt - 400;
+        await this._usageInFlight;
+        if (startedBeforeForce && this.usageCache.fetchedAt < requestedAt && !this._usageInFlight) {
+          await runFreshFetch();
+        }
+      } else {
+        await runFreshFetch();
       }
-      await this._usageInFlight;
     }
 
     return {
       fetchedAt: this.usageCache.fetchedAt,
       range: cleanRange,
       providers: this.usageCache.providers,
-      local: this.store.getUsageStats({ range: cleanRange }),
+      local: this.store.getUsageStats({ range: cleanRange, tzOffsetMin }),
     };
+  }
+
+  _resolveTurnTokenBaseline(channelId, model, threadId, { isAgy = false, isNewThread = false } = {}) {
+    if (isNewThread || !threadId) return null;
+    const latest = this.store.getLatestModelTokenUsage(channelId, model);
+    if (!latest?.total) return null;
+    if (latest.threadId && latest.threadId !== threadId) return null;
+    return normalizeTokenBucket(latest.total, { isAgy });
   }
 
   _enrichChannel(ch) {
@@ -1213,6 +1258,11 @@ export class HubEngine extends EventEmitter {
       resolveDone = r;
     });
 
+    const tokenBaseline = this._resolveTurnTokenBaseline(ch.id, targetModel, threadId, {
+      isAgy: false,
+      isNewThread,
+    });
+
     const turnState = {
       provider: 'codex',
       turnKey,
@@ -1233,6 +1283,7 @@ export class HubEngine extends EventEmitter {
       agentItemOrder: [],
       items: new Map(),
       itemOrder: [],
+      tokenBaseline,
       tokenUsage: null,
       lastPersistAt: 0,
       persistTimer: null,
@@ -1478,6 +1529,11 @@ export class HubEngine extends EventEmitter {
       resolveDone = r;
     });
 
+    const tokenBaseline = this._resolveTurnTokenBaseline(ch.id, targetModel, existingConvId, {
+      isAgy: true,
+      isNewThread: !existingConvId,
+    });
+
     const turnState = {
       provider: 'antigravity',
       turnKey,
@@ -1499,6 +1555,7 @@ export class HubEngine extends EventEmitter {
       agentItemOrder: [],
       items: new Map(),
       itemOrder: [],
+      tokenBaseline,
       tokenUsage: null,
       lastPersistAt: 0,
       persistTimer: null,
@@ -1534,7 +1591,10 @@ export class HubEngine extends EventEmitter {
         if (ev.event === 'step_update' && ev.step_update) {
           const su = ev.step_update;
           if (su.usage) {
-            turnState.tokenUsage = normalizeAgyUsage(su.usage);
+            turnState.tokenUsage = normalizeAgyUsage(su.usage, {
+              threadId: turnState.threadId,
+              baseline: turnState.tokenBaseline,
+            });
           }
 
           if (su.step_type === 'agent_response') {
@@ -1602,7 +1662,10 @@ export class HubEngine extends EventEmitter {
             turnState.content = r.response.trimEnd();
           }
           if (r.usage) {
-            turnState.tokenUsage = normalizeAgyUsage(r.usage);
+            turnState.tokenUsage = normalizeAgyUsage(r.usage, {
+              threadId: turnState.threadId,
+              baseline: turnState.tokenBaseline,
+            });
           }
           cleanup();
           const ok = String(r.status || '').toUpperCase() === 'SUCCESS';
@@ -4168,7 +4231,43 @@ export class HubEngine extends EventEmitter {
 
   _handleCodexNotification({ nodeId, method, params }) {
     if (method === 'account/rateLimits/updated') {
-      this._scheduleUsageRefresh(600, { force: true });
+      const existingCodex = this.usageCache.providers?.codex || null;
+      const pushed = normalizeCodexRateLimits(
+        params,
+        existingCodex
+          ? {
+              account: {
+                email: existingCodex.email,
+                planType: existingCodex.planType,
+              },
+              resetCredits: existingCodex.resetCredits,
+            }
+          : null,
+        nodeId
+      );
+      if (pushed?.available && this.usageCache.providers) {
+        this.usageCache = {
+          fetchedAt: Date.now(),
+          providers: {
+            ...this.usageCache.providers,
+            codex: {
+              ...pushed,
+              email: pushed.email || existingCodex?.email || null,
+              planType: pushed.planType || existingCodex?.planType || null,
+              resetCredits: pushed.resetCredits || existingCodex?.resetCredits || 0,
+            },
+          },
+        };
+        if (!this._stopped) {
+          this._broadcast('usage:update', {
+            fetchedAt: this.usageCache.fetchedAt,
+            range: 'today',
+            providers: this.usageCache.providers,
+            local: this.store.getUsageStats({ range: 'today' }),
+          });
+        }
+      }
+      this._scheduleUsageRefresh(1200, { force: true });
       return;
     }
     const threadId = params?.threadId || params?.thread?.id;
@@ -4330,7 +4429,14 @@ export class HubEngine extends EventEmitter {
 
       case 'thread/tokenUsage/updated': {
         if (params?.tokenUsage) {
-          turnState.tokenUsage = params.tokenUsage;
+          const rawUsage = params.tokenUsage;
+          const curTotal = rawUsage.total ? normalizeTokenBucket(rawUsage.total, { isAgy: false }) : null;
+          const turnDelta = curTotal ? computeTokenDelta(curTotal, turnState.tokenBaseline) : null;
+          turnState.tokenUsage = {
+            ...rawUsage,
+            threadId: turnState.threadId || null,
+            ...(turnDelta ? { turn: turnDelta } : {}),
+          };
           this._emitLiveUpdate(turnState);
         }
         break;

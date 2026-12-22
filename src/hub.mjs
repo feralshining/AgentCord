@@ -834,7 +834,9 @@ export function createHubServer({
       if (method === 'GET' && pathname === '/api/usage') {
         const force = url.searchParams.get('refresh') === '1' || url.searchParams.get('force') === '1';
         const range = url.searchParams.get('range') || 'today';
-        const snapshot = await engine.getUsageSnapshot({ force, range });
+        const tzRaw = url.searchParams.get('tzOffsetMin');
+        const tzOffsetMin = tzRaw !== null && tzRaw !== '' && Number.isFinite(Number(tzRaw)) ? Math.trunc(Number(tzRaw)) : null;
+        const snapshot = await engine.getUsageSnapshot({ force, range, tzOffsetMin });
         return sendJson(res, 200, snapshot, req);
       }
 

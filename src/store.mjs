@@ -29,6 +29,95 @@ export function normalizeModels(models, fallbackModel = 'gpt-5.3-codex') {
   return deduped;
 }
 
+export function normalizeTokenBucket(raw, { isAgy = false } = {}) {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      totalTokens: 0,
+      inputTokens: 0,
+      uncachedInputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      reasoningTokens: 0,
+      effectiveTokens: 0,
+    };
+  }
+  const rawTotal = Math.max(0, Number(raw.totalTokens ?? raw.total_tokens ?? 0) || 0);
+  const rawInput = Math.max(0, Number(raw.inputTokens ?? raw.input_tokens ?? 0) || 0);
+  const output = Math.max(0, Number(raw.outputTokens ?? raw.output_tokens ?? 0) || 0);
+  const cached = Math.max(
+    0,
+    Number(
+      raw.cachedTokens ??
+        raw.cachedInputTokens ??
+        raw.cacheReadTokens ??
+        raw.cache_read_tokens ??
+        0
+    ) || 0
+  );
+  const reasoning = Math.max(
+    0,
+    Number(
+      raw.reasoningTokens ??
+        raw.reasoningOutputTokens ??
+        raw.thinkingTokens ??
+        raw.thinking_tokens ??
+        0
+    ) || 0
+  );
+
+  // Antigravity CLI reports cache_read_tokens separately from input_tokens/total_tokens,
+  // whereas Codex includes cachedInputTokens inside inputTokens/totalTokens.
+  // Normalize both into a single cache-inclusive accounting model so cross-provider totals
+  // and cache-hit rates are always mathematically consistent (cached <= input <= total).
+  const isCacheExclusive =
+    raw.cacheExclusive === true ||
+    (isAgy && raw.cacheExclusive !== false && cached > 0 && rawTotal <= rawInput + output + 16);
+
+  const input = isCacheExclusive ? rawInput + cached : Math.max(rawInput, cached);
+  const uncachedInput = isCacheExclusive ? rawInput : Math.max(0, input - cached);
+  const total = isCacheExclusive ? input + output : Math.max(rawTotal, input + output);
+  const effective = uncachedInput + output;
+
+  return {
+    totalTokens: total,
+    inputTokens: input,
+    uncachedInputTokens: uncachedInput,
+    outputTokens: output,
+    cachedTokens: cached,
+    reasoningTokens: reasoning,
+    effectiveTokens: effective,
+    cacheExclusive: false,
+  };
+}
+
+export function computeTokenDelta(cur, prev) {
+  if (!cur) return normalizeTokenBucket(null);
+  if (
+    prev &&
+    cur.totalTokens >= prev.totalTokens &&
+    cur.inputTokens >= prev.inputTokens &&
+    cur.outputTokens >= prev.outputTokens
+  ) {
+    const input = Math.max(0, cur.inputTokens - prev.inputTokens);
+    const cached = Math.min(input, Math.max(0, cur.cachedTokens - prev.cachedTokens));
+    const uncachedInput = Math.max(0, input - cached);
+    const output = Math.max(0, cur.outputTokens - prev.outputTokens);
+    const total = Math.max(input + output, cur.totalTokens - prev.totalTokens);
+    const reasoning = Math.max(0, cur.reasoningTokens - prev.reasoningTokens);
+    return {
+      totalTokens: total,
+      inputTokens: input,
+      uncachedInputTokens: uncachedInput,
+      outputTokens: output,
+      cachedTokens: cached,
+      reasoningTokens: reasoning,
+      effectiveTokens: uncachedInput + output,
+      cacheExclusive: false,
+    };
+  }
+  return { ...cur, cacheExclusive: false };
+}
+
 export function normalizeServiceTier(value, fallback = 'default') {
   if (value === true) return 'fast';
   if (value === false) return 'default';
@@ -927,13 +1016,41 @@ export class CordStore {
     return rows.reverse().map((r) => this._hydrateMessage(r));
   }
 
-  getUsageStats({ range = 'today' } = {}) {
+  getLatestModelTokenUsage(channelId, model) {
+    const row = this.db
+      .prepare(
+        `
+        SELECT token_usage_json
+        FROM messages
+        WHERE channel_id = ? AND model = ? AND author_kind IN ('codex', 'agy') AND status != 'streaming' AND token_usage_json IS NOT NULL
+        ORDER BY seq DESC, created_at DESC
+        LIMIT 1
+      `
+      )
+      .get(channelId, model);
+    if (!row?.token_usage_json) return null;
+    try {
+      return JSON.parse(row.token_usage_json);
+    } catch {
+      return null;
+    }
+  }
+
+  getUsageStats({ range = 'today', tzOffsetMin = null } = {}) {
     const cleanRange = range === '7d' || range === 'all' ? range : 'today';
     let sinceMs = 0;
     if (cleanRange === 'today') {
-      const now = new Date();
-      now.setHours(0, 0, 0, 0);
-      sinceMs = now.getTime();
+      const parsedTz = tzOffsetMin !== null && tzOffsetMin !== undefined && tzOffsetMin !== '' ? Number(tzOffsetMin) : NaN;
+      if (Number.isFinite(parsedTz) && parsedTz >= -840 && parsedTz <= 840) {
+        const offsetMs = Math.trunc(parsedTz) * 60_000;
+        const localNow = Date.now() - offsetMs;
+        const localMidnight = localNow - (((localNow % 86_400_000) + 86_400_000) % 86_400_000);
+        sinceMs = localMidnight + offsetMs;
+      } else {
+        const now = new Date();
+        now.setHours(0, 0, 0, 0);
+        sinceMs = now.getTime();
+      }
     } else if (cleanRange === '7d') {
       sinceMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
     }
@@ -942,9 +1059,11 @@ export class CordStore {
       turns: 0,
       totalTokens: 0,
       inputTokens: 0,
+      uncachedInputTokens: 0,
       outputTokens: 0,
       cachedTokens: 0,
       reasoningTokens: 0,
+      effectiveTokens: 0,
       durationMs: 0,
       durationCount: 0,
     });
@@ -957,7 +1076,7 @@ export class CordStore {
     };
     const byModelMap = new Map();
 
-    // Scan in chronological order so Codex cumulative `total` can be converted to exact per-turn deltas!
+    // Scan in chronological order so cumulative totals (both Codex and AGY) convert to exact per-turn deltas.
     const rows = this.db
       .prepare(
         `
@@ -969,7 +1088,7 @@ export class CordStore {
       )
       .all();
 
-    const prevCodexTotals = new Map(); // `${channel_id}:${model}` -> { total, input, output, cached, reasoning }
+    const prevTotals = new Map(); // `${channel_id}:${model}` -> { ...normalizedTotal, threadId }
 
     const classifyProvider = (authorKind, model) => {
       const m = String(model || '').toLowerCase();
@@ -983,6 +1102,7 @@ export class CordStore {
     for (const r of rows) {
       const model = r.model || (r.author_kind === 'agy' ? 'agy:gemini-2.5-pro' : 'gpt-5.3-codex');
       const provider = classifyProvider(r.author_kind, model);
+      const isAgy = r.author_kind === 'agy';
       let usage = null;
       if (r.token_usage_json) {
         try {
@@ -992,39 +1112,23 @@ export class CordStore {
         }
       }
 
-      let turnTok = { total: 0, input: 0, output: 0, cached: 0, reasoning: 0 };
+      let turnTok = normalizeTokenBucket(null);
       if (usage && typeof usage === 'object') {
-        if (r.author_kind === 'codex' && usage.total) {
-          const cur = {
-            total: Number(usage.total.totalTokens || 0),
-            input: Number(usage.total.inputTokens || 0),
-            output: Number(usage.total.outputTokens || 0),
-            cached: Number(usage.total.cachedInputTokens || usage.total.cacheReadTokens || 0),
-            reasoning: Number(usage.total.reasoningOutputTokens || usage.total.thinkingTokens || 0),
-          };
-          const key = `${r.channel_id}:${model}`;
-          const prev = prevCodexTotals.get(key);
-          if (prev && cur.total >= prev.total) {
-            turnTok = {
-              total: cur.total - prev.total,
-              input: Math.max(0, cur.input - prev.input),
-              output: Math.max(0, cur.output - prev.output),
-              cached: Math.max(0, cur.cached - prev.cached),
-              reasoning: Math.max(0, cur.reasoning - prev.reasoning),
-            };
-          } else {
-            turnTok = cur;
-          }
-          prevCodexTotals.set(key, cur);
+        const key = `${r.channel_id}:${model}`;
+        const threadId = typeof usage.threadId === 'string' && usage.threadId ? usage.threadId : null;
+        const curTotal = usage.total ? normalizeTokenBucket(usage.total, { isAgy }) : null;
+
+        if (usage.turn && typeof usage.turn === 'object') {
+          turnTok = normalizeTokenBucket(usage.turn, { isAgy });
+          if (curTotal) prevTotals.set(key, { ...curTotal, threadId });
+        } else if (curTotal) {
+          const prev = prevTotals.get(key) || null;
+          const sameThread = !prev || !threadId || !prev.threadId || prev.threadId === threadId;
+          turnTok = sameThread ? computeTokenDelta(curTotal, prev) : { ...curTotal };
+          prevTotals.set(key, { ...curTotal, threadId });
         } else {
-          const src = usage.last || usage.total || usage;
-          turnTok = {
-            total: Number(src.totalTokens || 0),
-            input: Number(src.inputTokens || 0),
-            output: Number(src.outputTokens || 0),
-            cached: Number(src.cachedInputTokens || src.cacheReadTokens || 0),
-            reasoning: Number(src.reasoningOutputTokens || src.thinkingTokens || 0),
-          };
+          const src = usage.last || usage;
+          turnTok = normalizeTokenBucket(src, { isAgy });
         }
       }
 
@@ -1033,11 +1137,13 @@ export class CordStore {
       const dur = Number(r.duration_ms || 0);
       const addTo = (b) => {
         b.turns += 1;
-        b.totalTokens += turnTok.total;
-        b.inputTokens += turnTok.input;
-        b.outputTokens += turnTok.output;
-        b.cachedTokens += turnTok.cached;
-        b.reasoningTokens += turnTok.reasoning;
+        b.totalTokens += turnTok.totalTokens;
+        b.inputTokens += turnTok.inputTokens;
+        b.uncachedInputTokens += turnTok.uncachedInputTokens;
+        b.outputTokens += turnTok.outputTokens;
+        b.cachedTokens += turnTok.cachedTokens;
+        b.reasoningTokens += turnTok.reasoningTokens;
+        b.effectiveTokens += turnTok.effectiveTokens;
         if (dur > 0) {
           b.durationMs += dur;
           b.durationCount += 1;
@@ -1057,9 +1163,11 @@ export class CordStore {
       turns: b.turns,
       totalTokens: b.totalTokens,
       inputTokens: b.inputTokens,
+      uncachedInputTokens: b.uncachedInputTokens,
       outputTokens: b.outputTokens,
       cachedTokens: b.cachedTokens,
       reasoningTokens: b.reasoningTokens,
+      effectiveTokens: b.effectiveTokens,
       avgDurationMs: b.durationCount > 0 ? Math.round(b.durationMs / b.durationCount) : 0,
     });
 

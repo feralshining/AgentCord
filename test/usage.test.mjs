@@ -78,6 +78,33 @@ test('parseAgyUsageOutput parses JSON command.data.groups and TSV fallback', () 
   const parsedTsv = parseAgyUsageOutput(tsv);
   assert.equal(parsedTsv.gemini.windows[0].remainingPercent, 88);
   assert.equal(parsedTsv.claude.windows[0].remainingPercent, 55);
+
+  // Proto3 JSON omits zero-value `remaining_fraction` when a bucket is exhausted (0% remaining).
+  // Parser must keep the exhausted window at 0% instead of dropping it!
+  const protoZeroPayload = {
+    response: 'Gemini Models\tFive Hour Limit Remaining\t0%\t2026-12-22T15:00:00Z\n',
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', reset_time: '2026-12-22T15:00:00Z' },
+              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', reset_time: '2026-12-27T00:00:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  const parsedZero = parseAgyUsageOutput(protoZeroPayload);
+  assert.equal(parsedZero.gemini.windows.length, 2);
+  assert.equal(parsedZero.gemini.windows[0].id, '5h');
+  assert.equal(parsedZero.gemini.windows[0].remainingPercent, 0);
+  assert.equal(parsedZero.gemini.windows[0].usedPercent, 100);
+  assert.equal(parsedZero.gemini.windows[1].id, 'weekly');
+  assert.equal(parsedZero.gemini.windows[1].remainingPercent, 0);
+  assert.equal(parsedZero.gemini.windows[1].usedPercent, 100);
 });
 
 test('normalizeCodexRateLimits converts Unix seconds resetsAt to ms and orders windows', () => {
@@ -169,7 +196,7 @@ test('CordStore.getUsageStats computes exact monotonic Codex deltas, AGY totals,
     durationMs: 3000,
   });
 
-  // AGY Gemini turn
+  // AGY Gemini multi-turn cumulative usage (real `agy` CLI reports cumulative totals & separate cache_read_tokens)
   store.appendMessage({
     channelId: ch.id,
     authorId: 'agy:gemini-2.5-pro',
@@ -177,10 +204,24 @@ test('CordStore.getUsageStats computes exact monotonic Codex deltas, AGY totals,
     authorKind: 'agy',
     nodeId: 'mac',
     model: 'agy:gemini-2.5-pro',
-    content: 'gemini reply',
+    content: 'gemini reply 1',
     status: 'completed',
     tokenUsage: { total: { totalTokens: 12_000, inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 6_000 } },
     durationMs: 1500,
+  });
+
+  // AGY Gemini turn 2 on same conversation (cumulative grows from 12k/6k -> 17k/18k; delta must be +5k non-cached & +12k cache!)
+  store.appendMessage({
+    channelId: ch.id,
+    authorId: 'agy:gemini-2.5-pro',
+    authorName: 'Gemini 2.5 Pro',
+    authorKind: 'agy',
+    nodeId: 'mac',
+    model: 'agy:gemini-2.5-pro',
+    content: 'gemini reply 2',
+    status: 'completed',
+    tokenUsage: { total: { totalTokens: 17_000, inputTokens: 14_000, outputTokens: 3_000, cacheReadTokens: 18_000 } },
+    durationMs: 2500,
   });
 
   // AGY Claude turn (aged 10 days back to verify range filtering!)
@@ -204,16 +245,34 @@ test('CordStore.getUsageStats computes exact monotonic Codex deltas, AGY totals,
   assert.equal(todayStats.byProvider.codex.totalTokens, 290_000);
   assert.equal(todayStats.byProvider.codex.inputTokens, 230_000);
   assert.equal(todayStats.byProvider.codex.cachedTokens, 130_000);
+  assert.equal(todayStats.byProvider.codex.effectiveTokens, 160_000);
   assert.equal(todayStats.byProvider.codex.avgDurationMs, 3000);
-  assert.equal(todayStats.byProvider.gemini.turns, 1);
-  assert.equal(todayStats.byProvider.gemini.totalTokens, 12_000);
+
+  // AGY Gemini normalized cache-inclusive total across both cumulative turns = 14k uncached + 18k cached + 3k output = 35k
+  assert.equal(todayStats.byProvider.gemini.turns, 2);
+  assert.equal(todayStats.byProvider.gemini.totalTokens, 35_000);
+  assert.equal(todayStats.byProvider.gemini.inputTokens, 32_000);
+  assert.equal(todayStats.byProvider.gemini.uncachedInputTokens, 14_000);
+  assert.equal(todayStats.byProvider.gemini.cachedTokens, 18_000);
+  assert.equal(todayStats.byProvider.gemini.effectiveTokens, 17_000);
   assert.equal(todayStats.byProvider.claude.turns, 0);
-  assert.equal(todayStats.totals.totalTokens, 302_000);
+
+  // Cross-provider invariant: cachedTokens <= inputTokens <= totalTokens ALWAYS holds
+  assert.equal(todayStats.totals.totalTokens, 325_000);
+  assert.ok(todayStats.totals.cachedTokens <= todayStats.totals.inputTokens);
+  assert.ok(todayStats.totals.inputTokens <= todayStats.totals.totalTokens);
+
+  // Client timezone offset test (UTC+9 => tzOffsetMin = -540)
+  const kstStats = store.getUsageStats({ range: 'today', tzOffsetMin: -540 });
+  assert.equal(kstStats.range, 'today');
+  assert.ok(kstStats.sinceMs > 0 && kstStats.sinceMs <= Date.now());
 
   const allStats = store.getUsageStats({ range: 'all' });
   assert.equal(allStats.byProvider.claude.turns, 1);
-  assert.equal(allStats.byProvider.claude.totalTokens, 8_000);
-  assert.equal(allStats.totals.totalTokens, 310_000);
+  // Old Claude normalized cache-inclusive total = 6.5k + 2k + 1.5k = 10k
+  assert.equal(allStats.byProvider.claude.totalTokens, 10_000);
+  assert.equal(allStats.byProvider.claude.effectiveTokens, 8_000);
+  assert.equal(allStats.totals.totalTokens, 335_000);
   assert.equal(allStats.byModel.length, 3);
   assert.equal(allStats.byModel[0].model, 'gpt-5.3-codex');
 });
@@ -303,7 +362,7 @@ test('Remote /agy/usage + Hub GET /api/usage returns live Codex, Gemini, Claude 
   await hub.engine.nodes.get('mac').ensureReady(5000);
   await hub.engine.agyNodes.get('mac').ensureReady();
 
-  // Run one AGY turn so local DB stats have live entries
+  // Run 2 consecutive AGY turns on the same channel to verify cumulative delta tracking E2E!
   await hub.engine.sendToCodex({
     channel: 'usage-check',
     node: 'mac',
@@ -311,11 +370,21 @@ test('Remote /agy/usage + Hub GET /api/usage returns live Codex, Gemini, Claude 
     effort: 'medium',
     authorKind: 'owner',
     authorName: 'Owner',
-    message: 'Quick ping for usage stats',
+    message: 'Quick ping 1 for usage stats',
+    wait: true,
+  });
+  await hub.engine.sendToCodex({
+    channel: 'usage-check',
+    node: 'mac',
+    models: ['agy:gemini-2.5-pro', 'agy:claude-opus-4-6'],
+    effort: 'medium',
+    authorKind: 'owner',
+    authorName: 'Owner',
+    message: 'Quick ping 2 for cumulative delta check',
     wait: true,
   });
 
-  const apiRes = await fetch(`http://127.0.0.1:${hubPort}/api/usage?refresh=1&range=all`, {
+  const apiRes = await fetch(`http://127.0.0.1:${hubPort}/api/usage?refresh=1&range=all&tzOffsetMin=-540`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   assert.equal(apiRes.status, 200);
@@ -346,9 +415,25 @@ test('Remote /agy/usage + Hub GET /api/usage returns live Codex, Gemini, Claude 
   assert.equal(snap.providers.claude.windows[0].remainingPercent, 82);
   assert.equal(snap.providers.claude.windows[1].remainingPercent, 14);
 
-  // Local SQLite stats reflect the 2 AGY turns we just ran
-  assert.equal(snap.local.byProvider.gemini.turns, 1);
-  assert.equal(snap.local.byProvider.gemini.totalTokens, 1245);
-  assert.equal(snap.local.byProvider.claude.turns, 1);
-  assert.equal(snap.local.byProvider.claude.totalTokens, 1245);
+  // Local SQLite stats reflect exact 2-turn cumulative deltas (2 * (1200 + 800 + 45) = 4090, NOT 3x overcount!)
+  assert.equal(snap.local.byProvider.gemini.turns, 2);
+  assert.equal(snap.local.byProvider.gemini.totalTokens, 4090);
+  assert.equal(snap.local.byProvider.gemini.effectiveTokens, 2490);
+  assert.equal(snap.local.byProvider.gemini.cachedTokens, 1600);
+  assert.equal(snap.local.byProvider.claude.turns, 2);
+  assert.equal(snap.local.byProvider.claude.totalTokens, 4090);
+  assert.equal(snap.local.byProvider.claude.effectiveTokens, 2490);
+
+  // Live Codex account/rateLimits/updated notification updates cache immediately!
+  hub.engine._handleCodexNotification({
+    nodeId: 'mac',
+    method: 'account/rateLimits/updated',
+    params: {
+      rateLimits: {
+        planType: 'prolite',
+        primary: { usedPercent: 55, windowDurationMins: 10080, resetsAt: 1798322307 },
+      },
+    },
+  });
+  assert.equal(hub.engine.usageCache.providers.codex.windows[0].remainingPercent, 45);
 });
