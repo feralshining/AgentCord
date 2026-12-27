@@ -1202,7 +1202,13 @@ export class HubEngine extends EventEmitter {
           excludeTurns: true,
         });
         this.loadedThreads.add(threadKey);
-      } catch {
+      } catch (err) {
+        const errMsg = String(err?.message || '');
+        if (/active writer|thread-store conflict/i.test(errMsg)) {
+          throw new Error(
+            `Codex 세션(${threadId.slice(0, 8)}…)이 다른 Codex 앱에서 열려 있습니다(active writer). Codex 앱에서 해당 세션을 닫거나 종료한 뒤 다시 시도해 주세요.`
+          );
+        }
         threadId = null;
       }
     }
@@ -3185,6 +3191,339 @@ export class HubEngine extends EventEmitter {
       message: `↩️ \`${latest.model}\`의 직전 턴(\`${latest.turnId.slice(0, 12)}\`) 이전 상태로 스레드를 되돌렸습니다.`,
     });
     return { ok: true, model: latest.model, threadId, revertedTurnId: latest.turnId };
+  }
+
+  async listCodexThreads(nodeId = null, { limit = 50, cursor = null, searchTerm = null } = {}) {
+    const targetNodeId = nodeId && this.nodes.has(nodeId) ? nodeId : this._localNodeId();
+    const codexClient = this.nodes.get(targetNodeId);
+    if (!codexClient) throw new Error(`Unknown node "${targetNodeId}"`);
+    await codexClient.ensureReady(10_000);
+
+    const { threads, nextCursor } = await codexClient.listThreads({ limit, cursor, searchTerm });
+    const channels = this.store.listChannels({ nodeId: targetNodeId });
+    const threadToChannel = new Map();
+    for (const ch of channels) {
+      if (ch.threadId) threadToChannel.set(ch.threadId, ch);
+      for (const tid of Object.values(ch.modelThreads || {})) {
+        if (tid && !threadToChannel.has(tid)) threadToChannel.set(tid, ch);
+      }
+    }
+
+    const enriched = threads.map((t) => {
+      const linked = threadToChannel.get(t.id) || null;
+      return {
+        ...t,
+        nodeId: targetNodeId,
+        linkedChannelId: linked?.id || null,
+        linkedChannelName: linked?.name || null,
+        linkedChannelSlug: linked?.slug || null,
+      };
+    });
+    return { nodeId: targetNodeId, threads: enriched, nextCursor };
+  }
+
+  _extractCodexUserMessageText(item) {
+    if (!item || typeof item !== 'object') return '';
+    if (typeof item.text === 'string' && item.text.trim()) return item.text.trim();
+    const content = Array.isArray(item.content) ? item.content : [];
+    const parts = [];
+    for (const c of content) {
+      if (!c || typeof c !== 'object') continue;
+      if ((c.type === 'text' || c.type === 'input_text') && typeof c.text === 'string' && c.text.trim()) {
+        parts.push(c.text.trim());
+      } else if (c.type === 'localImage' && c.path) {
+        parts.push(`![image](${c.path})`);
+      } else if (c.type === 'image' && c.url) {
+        parts.push(`![image](${c.url})`);
+      }
+    }
+    return parts.join('\n\n').trim();
+  }
+
+  _convertCodexTurnsToMessages(turns, { nodeId, nodeShort, model }) {
+    const out = [];
+    const normMs = (v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      return n < 1e12 ? n * 1000 : n;
+    };
+
+    for (const turn of Array.isArray(turns) ? turns : []) {
+      if (!turn || typeof turn !== 'object') continue;
+      const turnTs = normMs(turn.startedAtMs || turn.startedAt);
+      const turnStatus =
+        turn.status === 'interrupted' ? 'interrupted' : turn.status === 'failed' ? 'failed' : 'completed';
+      const items = Array.isArray(turn.items) ? turn.items : [];
+
+      let agentTexts = [];
+      let activities = [];
+      let agentTs = null;
+
+      const flushAssistant = (isTurnEnd = false) => {
+        if (agentTexts.length === 0 && activities.length === 0) return;
+        out.push({
+          authorId: `codex-${nodeId}-${model}`,
+          authorName: `Codex · ${nodeShort}`,
+          authorKind: 'codex',
+          nodeId,
+          model,
+          turnId: turn.id || null,
+          content: agentTexts.join('\n\n'),
+          status: isTurnEnd ? turnStatus : 'completed',
+          activities,
+          durationMs: isTurnEnd ? (turn.durationMs ?? null) : null,
+          createdAt: agentTs || turnTs || Date.now(),
+        });
+        agentTexts = [];
+        activities = [];
+        agentTs = null;
+      };
+
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const itemTs = normMs(item.startedAtMs || item.completedAtMs) || turnTs;
+
+        if (item.type === 'userMessage') {
+          flushAssistant(false);
+          const text = this._extractCodexUserMessageText(item);
+          if (text) {
+            out.push({
+              authorId: 'owner',
+              authorName: 'Owner',
+              authorKind: 'owner',
+              nodeId,
+              model: null,
+              turnId: turn.id || null,
+              content: text,
+              status: 'completed',
+              activities: [],
+              durationMs: null,
+              createdAt: itemTs || Date.now(),
+            });
+          }
+        } else if (item.type === 'agentMessage') {
+          const text = typeof item.text === 'string' ? item.text.trim() : '';
+          if (text) {
+            agentTexts.push(text);
+            if (!agentTs && itemTs) agentTs = itemTs;
+          }
+        } else if (item.type === 'commandExecution') {
+          activities.push({
+            id: item.id || randomUUID(),
+            kind: 'command',
+            command: item.command || '',
+            cwd: item.cwd || '',
+            status: item.status || 'completed',
+            exitCode: item.exitCode ?? null,
+            durationMs: item.durationMs ?? null,
+            output: typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput.slice(-12_000) : '',
+          });
+          if (!agentTs && itemTs) agentTs = itemTs;
+        } else if (item.type === 'fileChange') {
+          activities.push({
+            id: item.id || randomUUID(),
+            kind: 'fileChange',
+            changes: normalizeFileChanges(item.changes),
+            status: item.status || 'completed',
+          });
+          if (!agentTs && itemTs) agentTs = itemTs;
+        } else if (item.type === 'reasoning') {
+          const summary = Array.isArray(item.summary) ? item.summary.join('\n').trim() : '';
+          if (summary) {
+            activities.push({
+              id: item.id || randomUUID(),
+              kind: 'reasoning',
+              summary: summary.slice(-6000),
+              status: 'completed',
+            });
+            if (!agentTs && itemTs) agentTs = itemTs;
+          }
+        } else if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
+          activities.push({
+            id: item.id || randomUUID(),
+            kind: 'tool',
+            tool: item.server ? `${item.server}/${item.tool}` : item.tool || 'tool',
+            status: item.status || 'completed',
+            durationMs: item.durationMs ?? null,
+          });
+          if (!agentTs && itemTs) agentTs = itemTs;
+        } else if (item.type === 'webSearch') {
+          const label = String(item.query || item.action?.url || '').trim();
+          if (label) {
+            activities.push({
+              id: item.id || randomUUID(),
+              kind: 'tool',
+              tool: `webSearch: ${label.slice(0, 80)}`,
+              status: 'completed',
+            });
+            if (!agentTs && itemTs) agentTs = itemTs;
+          }
+        }
+      }
+
+      flushAssistant(true);
+    }
+
+    return out;
+  }
+
+  async importCodexThread({
+    nodeId = null,
+    threadId,
+    channelId = null,
+    createNew = true,
+    name = null,
+    includeHistory = true,
+    sandbox = null,
+    approvalPolicy = null,
+  } = {}) {
+    const cleanThreadId = String(threadId || '').trim();
+    if (!cleanThreadId) throw new Error('threadId is required');
+
+    const targetNodeId = nodeId && this.nodes.has(nodeId) ? nodeId : this._localNodeId();
+    const codexClient = this.nodes.get(targetNodeId);
+    const nodeCfg = this.config.nodes[targetNodeId];
+    if (!codexClient || !nodeCfg) throw new Error(`Unknown node "${targetNodeId}"`);
+
+    await codexClient.ensureReady(10_000);
+
+    let resumed = null;
+    let activeWriterLocked = false;
+    try {
+      resumed = await codexClient.request(
+        'thread/resume',
+        {
+          threadId: cleanThreadId,
+          excludeTurns: !includeHistory,
+        },
+        120_000
+      );
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (/active writer|thread-store conflict/i.test(msg)) {
+        // Fallback: read-only snapshot via thread/read so the user can still import history immediately.
+        // Do NOT mark as loadedThreads — sending a turn later will call thread/resume once Codex Desktop releases the lock.
+        try {
+          resumed = await codexClient.request(
+            'thread/read',
+            {
+              threadId: cleanThreadId,
+              includeTurns: Boolean(includeHistory),
+            },
+            120_000
+          );
+          activeWriterLocked = true;
+        } catch {
+          throw new Error(
+            `해당 Codex 세션(${cleanThreadId.slice(0, 8)}…)은 현재 다른 Codex 앱/프로세스에서 열려 있습니다(active writer). Codex 앱에서 해당 세션을 닫거나 앱을 종료한 뒤 다시 시도해 주세요.`
+          );
+        }
+      } else {
+        throw new Error(`Codex 세션 불러오기 실패: ${msg}`);
+      }
+    }
+
+    const thread = resumed?.thread || {};
+    const resolvedCwd = String(resumed?.cwd || thread.cwd || nodeCfg.defaultCwd || process.cwd());
+    const resolvedModel = String(
+      resumed?.model || thread.model || codexClient.models?.[0]?.id || this.config.defaults.model
+    );
+    const resolvedEffort = String(resumed?.reasoningEffort || thread.reasoningEffort || this.config.defaults.effort);
+    const rawTitle = String(name || '').trim() ||
+      String(thread.name || thread.preview || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find(Boolean) ||
+      `codex-${cleanThreadId.slice(0, 8)}`;
+    const channelName = rawTitle.replace(/\s+/g, ' ').slice(0, 48).trim() || `codex-${cleanThreadId.slice(0, 8)}`;
+
+    let targetCh;
+    if (!createNew && channelId) {
+      const existing = this.store.getChannel(channelId);
+      if (!existing) throw new Error(`Channel not found: ${channelId}`);
+      if (existing.nodeId !== targetNodeId) {
+        throw new Error(`대상 채널(#${existing.name})의 노드가 ${existing.nodeId}이므로 ${targetNodeId} 세션을 연결할 수 없습니다.`);
+      }
+      const nextModels = existing.models.includes(resolvedModel)
+        ? existing.models
+        : normalizeTargetModels([resolvedModel, ...existing.models]);
+      const nextThreads = { ...(existing.modelThreads || {}), [resolvedModel]: cleanThreadId };
+      targetCh = this.store.updateChannel(existing.id, {
+        cwd: resolvedCwd,
+        models: nextModels,
+        modelThreads: nextThreads,
+        effort: resolvedEffort,
+      });
+    } else {
+      const created = this.createChannel({
+        name: channelName,
+        nodeId: targetNodeId,
+        cwd: resolvedCwd,
+        models: [resolvedModel],
+        effort: resolvedEffort,
+        sandbox: sandbox || this.config.defaults.sandbox,
+        approvalPolicy: approvalPolicy || this.config.defaults.approvalPolicy,
+        topic: `Codex 기존 세션 (${cleanThreadId.slice(0, 8)}…)`,
+      });
+      targetCh = this.store.updateChannel(created.id, {
+        modelThreads: { [resolvedModel]: cleanThreadId },
+        threadId: cleanThreadId,
+      });
+    }
+
+    const threadKey = `${targetNodeId}:${cleanThreadId}`;
+    if (!activeWriterLocked) {
+      this.loadedThreads.add(threadKey);
+    }
+    this.threadToMeta.set(threadKey, { channelId: targetCh.id, model: resolvedModel });
+
+    const turns = includeHistory && Array.isArray(thread.turns) ? thread.turns : [];
+    const converted = includeHistory
+      ? this._convertCodexTurnsToMessages(turns, {
+          nodeId: targetNodeId,
+          nodeShort: nodeCfg.short || targetNodeId.toUpperCase(),
+          model: resolvedModel,
+        })
+      : [];
+
+    let lastSeq = 0;
+    for (const m of converted) {
+      const saved = this.store.appendMessage({
+        channelId: targetCh.id,
+        ...m,
+      });
+      lastSeq = saved.seq;
+    }
+
+    const lockWarning = activeWriterLocked
+      ? '\n\n⚠️ 이 세션은 현재 다른 Codex 앱에서 열려 있어 대화 내역만 먼저 불러왔습니다. 여기서 새 메시지를 이어서 보내려면 Codex 앱에서 해당 세션을 닫거나 앱을 종료한 뒤 전송해 주세요.'
+      : '';
+    const note = this.postNote({
+      channelId: targetCh.id,
+      authorKind: 'system',
+      authorName: 'System',
+      message:
+        (includeHistory
+          ? `📥 기존 Codex 세션을 불러왔습니다. (\`${cleanThreadId}\` · ${turns.length}개 턴 / ${converted.length}개 메시지 복원 · 모델: \`${resolvedModel}\`)`
+          : `🔗 기존 Codex 세션 컨텍스트를 연결했습니다. (\`${cleanThreadId}\` · 모델: \`${resolvedModel}\`)`) + lockWarning,
+    });
+    if (note?.message?.seq) lastSeq = note.message.seq;
+    if (lastSeq > 0) {
+      this.store.setChannelModelSeenSeq(targetCh.id, resolvedModel, lastSeq);
+    }
+
+    const enriched = this._enrichChannel(this.store.getChannel(targetCh.id));
+    this._broadcast('channel:upsert', enriched);
+    return {
+      ok: true,
+      channel: enriched,
+      threadId: cleanThreadId,
+      model: resolvedModel,
+      cwd: resolvedCwd,
+      importedTurns: turns.length,
+      importedMessages: converted.length,
+      activeWriterLocked,
+    };
   }
 
   _consumePendingHandoffPrefix(channelId, targetModel) {

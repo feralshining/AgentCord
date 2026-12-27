@@ -28,12 +28,19 @@ export function detectLocalCodexBin() {
   if (process.env.AGENT_CORD_CODEX_BIN && existsSync(process.env.AGENT_CORD_CODEX_BIN)) {
     return process.env.AGENT_CORD_CODEX_BIN;
   }
-  const candidates = [
-    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
-    '/opt/homebrew/bin/codex',
-    '/usr/local/bin/codex',
-    join(homedir(), '.local/bin/codex'),
-  ];
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          join(homedir(), '.codex', 'plugins', '.plugin-appserver', 'codex.exe'),
+          join(homedir(), '.codex', '.sandbox-bin', 'codex.exe'),
+          join(homedir(), '.local', 'bin', 'codex.exe'),
+        ]
+      : [
+          '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+          '/opt/homebrew/bin/codex',
+          '/usr/local/bin/codex',
+          join(homedir(), '.local/bin/codex'),
+        ];
   for (const p of candidates) {
     if (existsSync(p)) return p;
   }

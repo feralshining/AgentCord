@@ -402,7 +402,7 @@ export class CodexNodeClient extends EventEmitter {
 
   _connectStdio() {
     const bin = this.config.codexBin || 'codex';
-    if (bin.includes('/') && !existsSync(bin)) {
+    if ((bin.includes('/') || bin.includes('\\')) && !existsSync(bin)) {
       this._setStatus('error', `Codex binary not found at ${bin}`);
       return;
     }
@@ -612,6 +612,45 @@ export class CodexNodeClient extends EventEmitter {
       this.request('account/read', {}, 4000).catch(() => null),
     ]);
     return normalizeCodexRateLimits(rateRes, accountRes, this.id);
+  }
+
+  async listThreads({ limit = 50, cursor = null, searchTerm = null } = {}) {
+    if (this.status !== 'online') {
+      throw new Error(`Node "${this.id}" Codex is offline (${this.lastError || this.status})`);
+    }
+    const params = {
+      limit: Math.min(Math.max(Number(limit) || 50, 1), 100),
+    };
+    if (cursor) params.cursor = String(cursor);
+    if (searchTerm && String(searchTerm).trim()) params.searchTerm = String(searchTerm).trim();
+
+    const res = await this.request('thread/list', params, 15_000);
+    const list = Array.isArray(res?.data) ? res.data : Array.isArray(res?.threads) ? res.threads : [];
+    const normTs = (v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      return n < 1e12 ? n * 1000 : n;
+    };
+    const threads = list
+      .filter((t) => t && typeof t === 'object' && t.id)
+      .map((t) => ({
+        id: String(t.id),
+        name: String(t.name || '').trim(),
+        preview: String(t.preview || '').trim(),
+        cwd: String(t.cwd || '').trim(),
+        model: t.model || null,
+        reasoningEffort: t.reasoningEffort || null,
+        createdAt: normTs(t.createdAt),
+        updatedAt: normTs(t.updatedAt || t.recencyAt || t.createdAt),
+        status: typeof t.status === 'string' ? t.status : t.status?.type || 'unknown',
+        originator: t.originator || null,
+        source: t.source || null,
+        cliVersion: t.cliVersion || null,
+      }));
+    return {
+      threads,
+      nextCursor: res?.nextCursor || null,
+    };
   }
 
   async listSkills(cwd = null) {

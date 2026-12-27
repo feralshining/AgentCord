@@ -1318,7 +1318,7 @@ function syncNodeSelectOptions() {
       return `<option value="${esc(n.id)}">${esc(code)} — ${esc(label)}${esc(suffix)}</option>`;
     })
     .join('');
-  for (const selId of ['ins-node', 'new-ch-node', 'handoff-node']) {
+  for (const selId of ['ins-node', 'new-ch-node', 'handoff-node', 'import-codex-node']) {
     const sel = $(selId);
     if (!sel) continue;
     const prev = sel.value;
@@ -4808,6 +4808,236 @@ function populateNewChannelModels(nodeId) {
   grid.innerHTML = parts.join('');
 }
 
+let importCodexState = {
+  nodeId: null,
+  threads: [],
+  nextCursor: null,
+  loading: false,
+  importingId: null,
+  dest: 'new',
+};
+
+function setImportCodexDest(dest) {
+  importCodexState.dest = dest === 'current' ? 'current' : 'new';
+  document.querySelectorAll('[data-import-dest]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.importDest === importCodexState.dest);
+  });
+  const nameWrap = $('import-codex-name-wrap');
+  if (nameWrap) nameWrap.classList.toggle('hidden', importCodexState.dest !== 'new');
+}
+
+function setImportCodexError(msg = '') {
+  const el = $('import-codex-error');
+  if (!el) return;
+  if (!msg) {
+    el.textContent = '';
+    el.classList.add('hidden');
+  } else {
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  }
+}
+
+function formatImportRelTime(ts) {
+  const ms = Number(ts);
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return '방금 전';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}분 전`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}시간 전`;
+  if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)}일 전`;
+  return new Date(ms).toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' });
+}
+
+function renderImportCodexList() {
+  const listEl = $('import-codex-list');
+  const moreWrap = $('import-codex-more-wrap');
+  if (!listEl) return;
+
+  const q = String($('import-codex-search')?.value || '').trim().toLowerCase();
+  const filtered = importCodexState.threads.filter((t) => {
+    if (!q) return true;
+    const hay = `${t.name || ''} ${t.preview || ''} ${t.cwd || ''} ${t.model || ''} ${t.id || ''}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (importCodexState.loading && importCodexState.threads.length === 0) {
+    listEl.innerHTML = '<div class="codex-import-empty">Codex 세션 목록을 불러오는 중...</div>';
+    moreWrap?.classList.add('hidden');
+    return;
+  }
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="codex-import-empty">${
+      importCodexState.threads.length === 0
+        ? '불러올 수 있는 기존 Codex 세션이 없습니다.'
+        : '검색어와 일치하는 Codex 세션이 없습니다.'
+    }</div>`;
+  } else {
+    listEl.innerHTML = filtered
+      .map((t) => {
+        const title = (t.name || t.preview || '(제목 없음)').split(/\r?\n/)[0].trim();
+        const preview = (t.preview || '').replace(/\s+/g, ' ').trim();
+        const subPreview = preview && preview !== title ? preview.slice(0, 140) : '';
+        const isBusy = importCodexState.importingId === t.id;
+        const when = formatImportRelTime(t.updatedAt || t.createdAt);
+        const linkedHtml = t.linkedChannelId
+          ? `<button type="button" class="btn btn-secondary btn-sm" data-open-linked="${esc(t.linkedChannelId)}" title="이미 연결된 채널로 이동">#${esc(t.linkedChannelName || t.linkedChannelSlug || '열기')}</button>`
+          : '';
+        return `
+          <div class="codex-import-item">
+            <div class="codex-import-main">
+              <div class="codex-import-title">${esc(title)}</div>
+              ${subPreview ? `<div class="codex-import-preview">${esc(subPreview)}</div>` : ''}
+              <div class="codex-import-meta">
+                ${t.model ? `<span class="codex-import-badge">${esc(t.model)}</span>` : ''}
+                ${when ? `<span class="codex-import-meta-item">${esc(when)}</span>` : ''}
+                ${t.cwd ? `<span class="codex-import-meta-item codex-import-cwd" title="${esc(t.cwd)}">${esc(t.cwd)}</span>` : ''}
+                <code class="codex-import-id">${esc(t.id.slice(0, 12))}</code>
+              </div>
+            </div>
+            <div class="codex-import-actions">
+              ${linkedHtml}
+              <button type="button" class="btn btn-primary btn-sm" data-import-thread="${esc(t.id)}" ${importCodexState.importingId ? 'disabled' : ''}>
+                ${isBusy ? '불러오는 중...' : '불러오기'}
+              </button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-open-linked]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cid = btn.dataset.openLinked;
+        if (!cid) return;
+        closeModals();
+        await selectChannel(cid);
+      });
+    });
+
+    listEl.querySelectorAll('[data-import-thread]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tid = btn.dataset.importThread;
+        if (tid) handleImportCodexThread(tid);
+      });
+    });
+  }
+
+  if (moreWrap) {
+    moreWrap.classList.toggle('hidden', !importCodexState.nextCursor || importCodexState.loading);
+  }
+}
+
+async function loadImportCodexThreads({ reset = true, cursor = null } = {}) {
+  const nodeId = $('import-codex-node')?.value || importCodexState.nodeId;
+  if (!nodeId) return;
+  importCodexState.nodeId = nodeId;
+  importCodexState.loading = true;
+  if (reset) {
+    importCodexState.threads = [];
+    importCodexState.nextCursor = null;
+  }
+  setImportCodexError('');
+  const refreshBtn = $('btn-import-codex-refresh');
+  if (refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = '조회 중...';
+  }
+  renderImportCodexList();
+
+  try {
+    const qs = new URLSearchParams({ limit: '50' });
+    if (cursor) qs.set('cursor', cursor);
+    const res = await api(`/api/nodes/${encodeURIComponent(nodeId)}/codex-threads?${qs.toString()}`);
+    const incoming = Array.isArray(res?.threads) ? res.threads : [];
+    if (reset) {
+      importCodexState.threads = incoming;
+    } else {
+      const seen = new Set(importCodexState.threads.map((t) => t.id));
+      for (const t of incoming) {
+        if (!seen.has(t.id)) importCodexState.threads.push(t);
+      }
+    }
+    importCodexState.nextCursor = res?.nextCursor || null;
+  } catch (err) {
+    setImportCodexError(`Codex 세션 목록 조회 실패: ${err.message}`);
+  } finally {
+    importCodexState.loading = false;
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = '↻ 새로고침';
+    }
+    renderImportCodexList();
+  }
+}
+
+async function handleImportCodexThread(threadId) {
+  if (importCodexState.importingId) return;
+  const nodeId = $('import-codex-node')?.value || importCodexState.nodeId;
+  const createNew = importCodexState.dest !== 'current';
+  const activeCh = getActiveChannel();
+  if (!createNew && !activeCh) {
+    setImportCodexError('연결할 현재 채널이 선택되어 있지 않습니다. 새 채널로 불러오기를 선택해 주세요.');
+    return;
+  }
+
+  importCodexState.importingId = threadId;
+  setImportCodexError('');
+  renderImportCodexList();
+
+  try {
+    const res = await api('/api/codex-threads/import', {
+      method: 'POST',
+      body: {
+        nodeId,
+        threadId,
+        createNew,
+        channelId: createNew ? null : activeCh.id,
+        name: createNew ? $('import-codex-name')?.value?.trim() || null : null,
+        includeHistory: Boolean($('import-codex-history')?.checked),
+      },
+    });
+    if (res?.channel?.id) {
+      upsertChannelLocal(res.channel);
+      closeModals();
+      await selectChannel(res.channel.id);
+      if (res.activeWriterLocked) {
+        toast(`📥 #${res.channel.name} 로 대화 내역(${res.importedMessages || 0}건)을 불러왔습니다. (이어서 보내려면 Codex 앱에서 해당 세션을 닫아 주세요)`);
+      } else {
+        toast(`📥 #${res.channel.name} 로 기존 Codex 세션(${res.importedTurns || 0}턴 · ${res.importedMessages || 0}건)을 불러왔습니다.`);
+      }
+    }
+  } catch (err) {
+    setImportCodexError(err.message);
+    toast(`세션 불러오기 실패: ${err.message}`, true);
+  } finally {
+    importCodexState.importingId = null;
+    renderImportCodexList();
+  }
+}
+
+function openImportCodexModal() {
+  syncNodeSelectOptions();
+  const preferredLocal =
+    state.nodes.find((n) => n.enabled && n.codexStatus === 'online')?.id ||
+    state.nodes.find((n) => n.enabled && n.transport === 'stdio')?.id ||
+    state.nodes.find((n) => n.enabled)?.id ||
+    state.nodes[0]?.id ||
+    'mac';
+  const nodeId = state.activeNodeFilter === 'all' ? preferredLocal : state.activeNodeFilter;
+  const nodeSel = $('import-codex-node');
+  if (nodeSel) nodeSel.value = nodeId;
+  if ($('import-codex-search')) $('import-codex-search').value = '';
+  if ($('import-codex-name')) $('import-codex-name').value = '';
+  if ($('import-codex-history')) $('import-codex-history').checked = true;
+  setImportCodexDest('new');
+  setImportCodexError('');
+  openModal('modal-import-codex');
+  loadImportCodexThreads({ reset: true });
+  setTimeout(() => $('import-codex-search')?.focus(), 20);
+}
+
 function openNewChannelModal() {
   syncNodeSelectOptions();
   const preferredLocal = state.nodes.find((n) => n.enabled && n.transport === 'stdio')?.id || state.nodes.find((n) => n.enabled)?.id || state.nodes[0]?.id || 'mac';
@@ -5350,7 +5580,17 @@ function bindEvents() {
   });
 
   $('btn-new-channel').addEventListener('click', openNewChannelModal);
+  $('btn-import-codex')?.addEventListener('click', openImportCodexModal);
   $('btn-rail-new').addEventListener('click', openNewChannelModal);
+  $('import-codex-node')?.addEventListener('change', () => loadImportCodexThreads({ reset: true }));
+  $('import-codex-search')?.addEventListener('input', () => renderImportCodexList());
+  $('btn-import-codex-refresh')?.addEventListener('click', () => loadImportCodexThreads({ reset: true }));
+  $('btn-import-codex-more')?.addEventListener('click', () => {
+    if (importCodexState.nextCursor) loadImportCodexThreads({ reset: false, cursor: importCodexState.nextCursor });
+  });
+  document.querySelectorAll('[data-import-dest]').forEach((btn) => {
+    btn.addEventListener('click', () => setImportCodexDest(btn.dataset.importDest));
+  });
   $('btn-rail-remote').addEventListener('click', openRemoteModal);
   $('btn-open-remote').addEventListener('click', openRemoteModal);
   $('modal-backdrop').addEventListener('click', closeModals);
@@ -7433,6 +7673,36 @@ const slashSpecs = [
   { name: 'skill', cat: 'SKILL', args: '<스킬명> [요청]', desc: '설치된 SKILL.md 지침 주입 실행 ($스킬명 단축 가능)', promptMode: true },
   // B. Native thread controls
   {
+    name: 'import',
+    cat: 'THREAD',
+    args: '[threadId]',
+    desc: '기존 Codex 세션 목록 열기 또는 threadId로 바로 불러오기 (/resume)',
+    aliases: ['resume'],
+    run: async (arg) => {
+      const tid = String(arg || '').trim();
+      if (!tid) {
+        openImportCodexModal();
+        return;
+      }
+      const activeCh = getActiveChannel();
+      const nodeId = activeCh?.nodeId || state.nodes.find((n) => n.enabled && n.codexStatus === 'online')?.id || null;
+      toast(`📥 Codex 세션(${tid.slice(0, 12)}…) 불러오는 중...`);
+      try {
+        const res = await api('/api/codex-threads/import', {
+          method: 'POST',
+          body: { nodeId, threadId: tid, createNew: true, includeHistory: true },
+        });
+        if (res?.channel?.id) {
+          upsertChannelLocal(res.channel);
+          await selectChannel(res.channel.id);
+          toast(`📥 #${res.channel.name} 로 기존 Codex 세션(${res.importedTurns || 0}턴)을 불러왔습니다.`);
+        }
+      } catch (err) {
+        toast(`세션 불러오기 실패: ${err.message}`, true);
+      }
+    },
+  },
+  {
     name: 'compact',
     cat: 'THREAD',
     args: '',
@@ -7939,6 +8209,7 @@ function search() {
       },
       osIcon(n.id),
     ]),
+    ['📥 기존 Codex 세션 불러오기', openImportCodexModal],
     ['새 채널', openNewChannelModal],
     ...commandRows,
   ];

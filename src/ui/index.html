@@ -36,9 +36,14 @@
             <h1 id="guild-title" class="guild-title">AgentCord</h1>
             <span id="ws-badge" class="ws-badge connecting" title="실시간 WebSocket 상태">연결 중</span>
           </div>
-          <button id="btn-new-channel" class="icon-btn" title="새 채널 만들기" aria-label="새 채널 만들기">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
-          </button>
+          <div class="guild-header-actions">
+            <button id="btn-import-codex" class="icon-btn" title="기존 Codex 세션 불러오기 (/import)" aria-label="기존 Codex 세션 불러오기">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </button>
+            <button id="btn-new-channel" class="icon-btn" title="새 채널 만들기" aria-label="새 채널 만들기">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
         </header>
 
         <div class="sidebar-search-wrap">
@@ -451,6 +456,50 @@
 
     <!-- Modal Backdrop -->
     <div id="modal-backdrop" class="modal-backdrop hidden"></div>
+
+    <!-- Modal: Import Existing Codex Session -->
+    <dialog id="modal-import-codex" class="modal-card modal-wide hidden" aria-labelledby="import-codex-title">
+      <div class="modal-head">
+        <div>
+          <h3 id="import-codex-title">📥 기존 Codex 세션 불러오기</h3>
+          <div class="attach-preview-meta">로컬/원격 Codex에 저장된 기존 세션을 대화 내역과 함께 AgentCord 채널로 가져옵니다.</div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal aria-label="닫기">&times;</button>
+      </div>
+      <div class="modal-body codex-import-body">
+        <div class="codex-import-toolbar">
+          <select id="import-codex-node" class="hdr-select" title="조회할 Codex 노드"></select>
+          <input id="import-codex-search" type="search" class="codex-import-search" placeholder="세션 제목 · 내용 · 작업 경로 · ID 검색..." autocomplete="off" />
+          <button type="button" id="btn-import-codex-refresh" class="btn btn-secondary btn-sm">↻ 새로고침</button>
+        </div>
+
+        <div class="codex-import-options">
+          <div class="seg-group" role="group" aria-label="불러오기 대상">
+            <button type="button" class="seg-btn active" data-import-dest="new">✨ 새 채널로 불러오기</button>
+            <button type="button" class="seg-btn" data-import-dest="current">🔀 현재 채널에 연결</button>
+          </div>
+          <label class="codex-import-check">
+            <input type="checkbox" id="import-codex-history" checked />
+            <span>이전 대화 내역도 채팅창으로 복원</span>
+          </label>
+        </div>
+
+        <div id="import-codex-name-wrap" class="field">
+          <span>새 채널 이름 (선택 · 비우면 세션 제목 자동 사용)</span>
+          <input id="import-codex-name" type="text" placeholder="비워두면 세션 제목에서 자동으로 생성됩니다" />
+        </div>
+
+        <div id="import-codex-error" class="codex-import-error hidden"></div>
+
+        <div id="import-codex-list" class="codex-import-list">
+          <div class="codex-import-empty">세션 목록을 불러오는 중...</div>
+        </div>
+
+        <div id="import-codex-more-wrap" class="codex-import-more-wrap hidden">
+          <button type="button" id="btn-import-codex-more" class="btn btn-secondary btn-sm">이전 세션 더 보기</button>
+        </div>
+      </div>
+    </dialog>
 
     <!-- Modal: New Channel -->
     <dialog id="modal-new-channel" class="modal-card hidden" aria-labelledby="new-ch-title">

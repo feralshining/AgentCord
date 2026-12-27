@@ -845,9 +845,16 @@ export function createHubServer({
         return sendJson(res, 200, { models: engine.getModelCatalog(nodeId) });
       }
 
-      const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)(\/reconnect|\/media|\/uploads|\/files)?$/);
+      const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)(\/reconnect|\/media|\/uploads|\/files|\/codex-threads)?$/);
       if (nodeMatch) {
         const nodeId = decodeURIComponent(nodeMatch[1]);
+        if (method === 'GET' && nodeMatch[2] === '/codex-threads') {
+          const limit = Number(url.searchParams.get('limit') || 50);
+          const cursor = url.searchParams.get('cursor') || null;
+          const q = url.searchParams.get('q') || null;
+          const result = await engine.listCodexThreads(nodeId, { limit, cursor, searchTerm: q });
+          return sendJson(res, 200, result, req);
+        }
         if (method === 'PATCH' && !nodeMatch[2]) {
           const body = await readJsonBody(req);
           return sendJson(res, 200, { node: engine.updateNodeConfig(nodeId, body) });
@@ -1191,6 +1198,21 @@ export function createHubServer({
         if (sub === 'checkpoint' && method === 'GET') {
           return sendJson(res, 200, engine.getChannelCheckpoint(chRef));
         }
+      }
+
+      if (method === 'POST' && pathname === '/api/codex-threads/import') {
+        const body = await readJsonBody(req);
+        const result = await engine.importCodexThread({
+          nodeId: body.nodeId || body.node || null,
+          threadId: body.threadId,
+          channelId: body.channelId || null,
+          createNew: body.createNew !== undefined ? Boolean(body.createNew) : true,
+          name: body.name || null,
+          includeHistory: body.includeHistory !== undefined ? Boolean(body.includeHistory) : true,
+          sandbox: body.sandbox || null,
+          approvalPolicy: body.approvalPolicy || null,
+        });
+        return sendJson(res, 201, result, req);
       }
 
       if (method === 'GET' && pathname === '/api/skills') {

@@ -691,8 +691,10 @@ export class CordStore {
     activities = [],
     tokenUsage = null,
     durationMs = null,
+    createdAt = null,
   }) {
     const now = Date.now();
+    const ts = Number.isFinite(Number(createdAt)) && Number(createdAt) > 0 ? Math.trunc(Number(createdAt)) : now;
     const id = randomUUID();
     const row = this.db
       .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages WHERE channel_id = ?')
@@ -726,7 +728,7 @@ export class CordStore {
         JSON.stringify(activities || []),
         tokenUsage ? JSON.stringify(tokenUsage) : null,
         durationMs,
-        now,
+        ts,
         now
       );
     this.db.prepare('UPDATE channels SET updated_at = ? WHERE id = ?').run(now, channelId);
