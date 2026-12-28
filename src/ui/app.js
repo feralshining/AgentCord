@@ -1329,16 +1329,40 @@ function getNode(nodeId) {
 function getCatalogForNode(nodeId) {
   const node = getNode(nodeId);
   if (node?.models?.length) return node.models;
+  const merged = [];
+  const seen = new Set();
   for (const n of state.nodes) {
-    if (n.models?.length) return n.models;
+    for (const m of n.models || []) {
+      if (!m?.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      merged.push(m);
+    }
   }
+  if (merged.length > 0) return merged;
   return [
-    { id: 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex', provider: 'codex', family: 'gpt', isDefault: true, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', provider: 'codex', family: 'gpt', isDefault: true, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.2-astra', displayName: 'GPT-6.2-Astra', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.1-terra', displayName: 'GPT-6.1 Terra', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6-astra', displayName: 'GPT-6-Astra', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6-sol', displayName: 'GPT-6-Sol', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6-luna', displayName: 'GPT-6-Luna', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-5.6-sol', displayName: 'GPT-5.6-Sol', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-5.6-terra', displayName: 'GPT-5.6-Terra', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-5.6-luna', displayName: 'GPT-5.6-Luna', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-5.5', displayName: 'GPT-5.5', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-5.4', displayName: 'GPT-5.4', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'gpt-5.2-codex', displayName: 'GPT-5.2-Codex', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'gpt-5', displayName: 'GPT-5', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'o3', displayName: 'o3', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'agy:gemini-4-neon', displayName: 'Gemini Neon', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'agy:gemini-4-carbon', displayName: 'Gemini Carbon', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'agy:gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'agy:gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'agy:claude-opus-5-5', displayName: 'Claude Opus 5.5', provider: 'antigravity', family: 'claude', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'agy:claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5', provider: 'antigravity', family: 'claude', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'agy:claude-opus-4-6', displayName: 'Claude Opus 4.6', provider: 'antigravity', family: 'claude', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'agy:claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', provider: 'antigravity', family: 'claude', isDefault: false, supportedReasoningEfforts: [] },
   ];

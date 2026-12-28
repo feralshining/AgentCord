@@ -175,10 +175,10 @@ export function detectLocalCodexBin() {
           join(homedir(), '.local', 'bin', 'codex.exe'),
         ]
       : [
+          join(homedir(), '.local/bin/codex'),
           '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
           '/opt/homebrew/bin/codex',
           '/usr/local/bin/codex',
-          join(homedir(), '.local/bin/codex'),
         ];
   for (const p of candidates) {
     if (existsSync(p)) return p;

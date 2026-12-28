@@ -584,14 +584,23 @@ export class CodexNodeClient extends EventEmitter {
     this.notify('initialized');
     this._setStatus('online', null);
 
-    // Fetch available models in the background, including legacy/hidden models enabled on the user's account.
-    this.request('model/list', { includeHidden: true, limit: 100 }, 10_000)
-      .then((res) => {
+    // Fetch ALL available models in the background (paginating nextCursor + including hidden/legacy models).
+    (async () => {
+      const seen = new Set();
+      const collected = [];
+      let cursor = null;
+      for (let page = 0; page < 10; page++) {
+        const params = { includeHidden: true, limit: 100 };
+        if (cursor) params.cursor = cursor;
+        const res = await this.request('model/list', params, 10_000);
         const list = Array.isArray(res?.data) ? res.data : [];
-        this.models = list
-          .map((m) => ({
-            id: m.id || m.model || m.slug,
-            displayName: m.displayName || m.id || m.model,
+        for (const m of list) {
+          const id = m?.id || m?.model || m?.slug;
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          collected.push({
+            id,
+            displayName: m.displayName || id,
             provider: 'codex',
             family: 'gpt',
             isDefault: Boolean(m.isDefault),
@@ -601,12 +610,17 @@ export class CodexNodeClient extends EventEmitter {
             serviceTiers: Array.isArray(m.serviceTiers) ? m.serviceTiers : [],
             additionalSpeedTiers: Array.isArray(m.additionalSpeedTiers) ? m.additionalSpeedTiers : [],
             defaultServiceTier: m.defaultServiceTier || null,
-          }))
-          .filter((m) => Boolean(m.id))
-          .sort((a, b) => Number(a.hidden) - Number(b.hidden));
+          });
+        }
+        const next = res?.nextCursor || res?.next_cursor || null;
+        if (!next || next === cursor || list.length === 0) break;
+        cursor = next;
+      }
+      if (collected.length > 0) {
+        this.models = collected.sort((a, b) => Number(a.hidden) - Number(b.hidden));
         this.emit('status', this.getSummary());
-      })
-      .catch(() => {});
+      }
+    })().catch(() => {});
   }
 
   async getRateLimits() {

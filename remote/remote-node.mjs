@@ -127,35 +127,63 @@ function detectCodexBin() {
   }
   const isWin = platform() === 'win32';
   const userHome = process.env.USERPROFILE || homedir();
-  const candidates = isWin
-    ? [
-        join(userHome, '.codex', 'plugins', '.plugin-appserver', 'codex.exe'),
-        join(userHome, '.codex', '.sandbox-bin', 'codex.exe'),
-        join(process.env.APPDATA || '', 'npm', 'codex.cmd'),
-        join(process.env.LOCALAPPDATA || '', 'Programs', 'codex', 'codex.exe'),
-        join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'codex.exe'),
-        join(userHome, '.cargo', 'bin', 'codex.exe'),
-        join(userHome, '.local', 'bin', 'codex.exe'),
-      ]
-    : [
-        '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
-        '/opt/homebrew/bin/codex',
-        '/usr/local/bin/codex',
-        join(homedir(), '.local', 'bin', 'codex'),
-        join(homedir(), '.npm-global', 'bin', 'codex'),
-        join(homedir(), '.cargo', 'bin', 'codex'),
-      ];
-  let fallbackExisting = null;
-  for (const p of candidates) {
-    if (!p || !existsSync(p)) continue;
-    if (probeBinaryVersion(p)) return p;
-    if (!fallbackExisting) fallbackExisting = p;
-  }
+  const candidates = [];
+  const pushUnique = (p) => {
+    if (p && existsSync(p) && !candidates.includes(p)) candidates.push(p);
+  };
+
   if (isWin) {
+    // 1. Codex Desktop runtime bins under %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe
+    try {
+      const codexBinRoot = join(process.env.LOCALAPPDATA || '', 'OpenAI', 'Codex', 'bin');
+      if (existsSync(codexBinRoot)) {
+        for (const entry of readdirSync(codexBinRoot)) {
+          pushUnique(join(codexBinRoot, entry, 'codex.exe'));
+        }
+      }
+    } catch {
+      // ignore
+    }
+    // 2. VS Code / Antigravity Codex extension bins
+    for (const extRoot of [join(userHome, '.vscode', 'extensions'), join(userHome, '.antigravity', 'extensions')]) {
+      try {
+        if (!existsSync(extRoot)) continue;
+        for (const entry of readdirSync(extRoot)) {
+          if (!/^openai\.(chatgpt|codex)/i.test(entry)) continue;
+          pushUnique(join(extRoot, entry, 'bin', 'windows-x86_64', 'codex.exe'));
+          pushUnique(join(extRoot, entry, 'bin', 'windows-aarch64', 'codex.exe'));
+        }
+      } catch {
+        // ignore
+      }
+    }
+    // 3. Standard user-level Codex installs
+    for (const p of [
+      join(userHome, '.codex', 'plugins', '.plugin-appserver', 'codex.exe'),
+      join(userHome, '.codex', '.sandbox-bin', 'codex.exe'),
+      join(process.env.APPDATA || '', 'npm', 'codex.cmd'),
+      join(process.env.LOCALAPPDATA || '', 'Programs', 'codex', 'codex.exe'),
+      join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'codex.exe'),
+      join(userHome, '.cargo', 'bin', 'codex.exe'),
+      join(userHome, '.local', 'bin', 'codex.exe'),
+    ]) {
+      pushUnique(p);
+    }
     const appxBin = detectWindowsAppxCodexBin();
-    if (appxBin && probeBinaryVersion(appxBin)) return appxBin;
-    if (!fallbackExisting && appxBin) fallbackExisting = appxBin;
+    if (appxBin) pushUnique(appxBin);
+  } else {
+    for (const p of [
+      join(homedir(), '.local', 'bin', 'codex'),
+      join(homedir(), '.npm-global', 'bin', 'codex'),
+      '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+      '/opt/homebrew/bin/codex',
+      '/usr/local/bin/codex',
+      join(homedir(), '.cargo', 'bin', 'codex'),
+    ]) {
+      pushUnique(p);
+    }
   }
+
   // Probe PATH via where / which so npm/winget/nvm shims are discovered automatically
   try {
     const probe = spawnSync(isWin ? 'where.exe' : 'which', ['codex'], {
@@ -163,12 +191,24 @@ function detectCodexBin() {
       timeout: 3000,
       windowsHide: true,
     });
-    const first = (probe.stdout || '').trim().split(/\r?\n/).find((line) => line.trim() && existsSync(line.trim()));
-    if (first) return first.trim();
+    for (const line of (probe.stdout || '').trim().split(/\r?\n/)) {
+      pushUnique(line.trim());
+    }
   } catch {
     // ignore
   }
-  if (fallbackExisting) return fallbackExisting;
+
+  // Pick the highest runnable version across all discovered binaries
+  const runnable = [];
+  for (const p of candidates) {
+    const ver = probeBinaryVersion(p);
+    if (ver) runnable.push({ path: p, version: ver });
+  }
+  if (runnable.length > 0) {
+    runnable.sort((a, b) => compareVersionDesc(a.version, b.version));
+    return runnable[0].path;
+  }
+  if (candidates.length > 0) return candidates[0];
   return isWin ? 'codex.cmd' : 'codex';
 }
 
