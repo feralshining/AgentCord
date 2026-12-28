@@ -126,13 +126,16 @@ function detectCodexBin() {
     return process.env.AGENT_CORD_CODEX_BIN;
   }
   const isWin = platform() === 'win32';
+  const userHome = process.env.USERPROFILE || homedir();
   const candidates = isWin
     ? [
+        join(userHome, '.codex', 'plugins', '.plugin-appserver', 'codex.exe'),
+        join(userHome, '.codex', '.sandbox-bin', 'codex.exe'),
         join(process.env.APPDATA || '', 'npm', 'codex.cmd'),
         join(process.env.LOCALAPPDATA || '', 'Programs', 'codex', 'codex.exe'),
         join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'codex.exe'),
-        join(process.env.USERPROFILE || homedir(), '.cargo', 'bin', 'codex.exe'),
-        join(process.env.USERPROFILE || homedir(), '.local', 'bin', 'codex.exe'),
+        join(userHome, '.cargo', 'bin', 'codex.exe'),
+        join(userHome, '.local', 'bin', 'codex.exe'),
       ]
     : [
         '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
@@ -142,12 +145,16 @@ function detectCodexBin() {
         join(homedir(), '.npm-global', 'bin', 'codex'),
         join(homedir(), '.cargo', 'bin', 'codex'),
       ];
+  let fallbackExisting = null;
   for (const p of candidates) {
-    if (p && existsSync(p)) return p;
+    if (!p || !existsSync(p)) continue;
+    if (probeBinaryVersion(p)) return p;
+    if (!fallbackExisting) fallbackExisting = p;
   }
   if (isWin) {
     const appxBin = detectWindowsAppxCodexBin();
-    if (appxBin) return appxBin;
+    if (appxBin && probeBinaryVersion(appxBin)) return appxBin;
+    if (!fallbackExisting && appxBin) fallbackExisting = appxBin;
   }
   // Probe PATH via where / which so npm/winget/nvm shims are discovered automatically
   try {
@@ -161,6 +168,7 @@ function detectCodexBin() {
   } catch {
     // ignore
   }
+  if (fallbackExisting) return fallbackExisting;
   return isWin ? 'codex.cmd' : 'codex';
 }
 
