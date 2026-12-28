@@ -8317,7 +8317,19 @@ details:not([open]) > .ins-fold-summary::after {
   color: var(--text-muted, #949ba4);
   line-height: 1.5;
 }
+.chat-header-left {
+  overflow: hidden;
+}
+.hdr-orch-pill {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 @media (max-width: 760px) {
+  #hdr-trigger-pill,
+  #hdr-orch-pill {
+    display: none;
+  }
   .composer-right-controls .composer-hint {
     display: none;
   }

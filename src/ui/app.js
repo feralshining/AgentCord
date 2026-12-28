@@ -2340,6 +2340,8 @@ function renderHeaderAndInspector() {
   pill.style.setProperty('--node-accent', activeNodeInfo.color);
   document.querySelector('.model-picker-anchor')?.classList.toggle('hidden', isMentionRoom);
   $('active-cwd-pill')?.classList.toggle('hidden', isMentionRoom);
+  $('hdr-effort')?.classList.toggle('hidden', isMentionRoom);
+  $('btn-hdr-fast')?.classList.toggle('hidden', isMentionRoom);
   $('hdr-trigger-pill')?.classList.toggle('hidden', !isMentionRoom);
   const orchPill = $('hdr-orch-pill');
   if (orchPill) {
