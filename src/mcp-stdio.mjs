@@ -78,7 +78,7 @@ const RAW_HUB_URL = DEMO_MODE
   ? ''
   : parsedArgs.hubUrl ||
     (process.env.AGENT_CORD_HUB_URL || '').trim() ||
-    (!parsedArgs.port && !process.env.AGENT_CORD_PORT && typeof config.hubUrl === 'string' ? config.hubUrl.trim() : '');
+    (!parsedArgs.port && typeof config.hubUrl === 'string' && config.hubUrl.trim() ? config.hubUrl.trim() : '');
 const HUB_PORT = parsedArgs.port || config.port;
 const HUB_BASE = RAW_HUB_URL ? RAW_HUB_URL.replace(/\/+$/, '') : `http://127.0.0.1:${HUB_PORT}`;
 const IS_REMOTE_HUB = !DEMO_MODE && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(HUB_BASE);

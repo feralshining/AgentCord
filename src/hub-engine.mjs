@@ -398,8 +398,14 @@ export class HubEngine extends EventEmitter {
       enableCrossNodeMcp: nodeCfg.transport === 'stdio',
       logger: this.log,
     });
+    const remoteHubUrl =
+      (this.config.publicBaseUrl && /^https?:\/\//i.test(this.config.publicBaseUrl)
+        ? this.config.publicBaseUrl.replace(/\/+$/, '')
+        : null) ||
+      (this.config.tailscaleIp ? `http://${this.config.tailscaleIp}:${this.config.port || 4870}` : null);
     const agyClient = new AntigravityNodeClient(nodeCfg, {
       authToken: this.config.authToken,
+      hubUrl: remoteHubUrl,
       logger: this.log,
     });
 

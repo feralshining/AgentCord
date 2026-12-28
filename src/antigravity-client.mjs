@@ -295,13 +295,15 @@ export function parseAgyUsageOutput(rawOrObj) {
 }
 
 class WarmAgyWorker extends EventEmitter {
-  constructor({ mode, bin, host, port, authToken, cwd, modelSlug, conversationId, sandbox, autoApprove, executionMode = null }) {
+  constructor({ mode, bin, host, port, authToken, hubUrl = null, workerNode = null, cwd, modelSlug, conversationId, sandbox, autoApprove, executionMode = null }) {
     super();
     this.mode = mode; // 'local' | 'remote'
     this.bin = bin;
     this.host = host;
     this.port = port;
     this.authToken = authToken;
+    this.hubUrl = hubUrl || null;
+    this.workerNode = workerNode || null;
     this.cwd = cwd;
     this.modelSlug = modelSlug;
     this.conversationId = conversationId || null;
@@ -382,6 +384,8 @@ class WarmAgyWorker extends EventEmitter {
       autoApprove: this.autoApprove ? '1' : '0',
     });
     if (this.conversationId) params.set('conversationId', this.conversationId);
+    if (this.hubUrl) params.set('hubUrl', this.hubUrl);
+    if (this.workerNode) params.set('workerNode', this.workerNode);
 
     const url = `ws://${this.host}:${this.port}/agy/ws?${params.toString()}`;
     await new Promise((resolve, reject) => {
@@ -464,10 +468,11 @@ class WarmAgyWorker extends EventEmitter {
 }
 
 export class AntigravityNodeClient extends EventEmitter {
-  constructor(nodeConfig, { authToken, logger = console } = {}) {
+  constructor(nodeConfig, { authToken, hubUrl = null, logger = console } = {}) {
     super();
     this.config = { ...nodeConfig };
     this.authToken = authToken || '';
+    this.hubUrl = hubUrl || null;
     this.log = logger;
 
     this.status = 'offline'; // offline | online | error
@@ -665,6 +670,8 @@ export class AntigravityNodeClient extends EventEmitter {
       host: this.config.host,
       port: this.config.port || 4871,
       authToken: this.authToken,
+      hubUrl: this.hubUrl,
+      workerNode: this.config.id,
       cwd,
       modelSlug,
       conversationId,

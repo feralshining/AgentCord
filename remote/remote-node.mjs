@@ -473,6 +473,15 @@ function buildRemoteAppServerArgs() {
   return args;
 }
 
+function buildChildEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  // Never leak remote-node daemon's own bind/port/cwd into child workers or their MCP servers
+  delete env.AGENT_CORD_PORT;
+  delete env.AGENT_CORD_BIND;
+  delete env.AGENT_CORD_CWD;
+  return env;
+}
+
 function ensureAppServer() {
   if (child && !child.killed && child.exitCode === null) return child;
   cachedInitResult = null;
@@ -486,7 +495,7 @@ function ensureAppServer() {
   console.log(`[agent-cord-node] Spawning ${CODEX_BIN} ${appServerArgs.join(' ')} (cwd=${DEFAULT_CWD})`);
   const spawned = spawn(launch.cmd, launch.args, {
     cwd: existsSync(DEFAULT_CWD) ? DEFAULT_CWD : process.cwd(),
-    env: { ...process.env, AGENT_CORD_WORKER: '1' },
+    env: buildChildEnv({ AGENT_CORD_WORKER: '1' }),
     stdio: ['pipe', 'pipe', 'pipe'],
     shell: needsShell,
     windowsHide: true,
@@ -1258,16 +1267,22 @@ server.on('upgrade', (req, socket) => {
     const convId = url.searchParams.get('conversationId') || '';
     const useSandbox = url.searchParams.get('sandbox') === '1';
     const autoApprove = url.searchParams.get('autoApprove') !== '0';
+    const hubUrlParam = (url.searchParams.get('hubUrl') || '').trim();
+    const workerNodeParam = (url.searchParams.get('workerNode') || '').trim();
 
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--model', model];
     if (convId) args.push('--conversation', convId);
     if (useSandbox) args.push('--sandbox');
     if (autoApprove) args.push('--dangerously-skip-permissions');
 
+    const agyExtraEnv = {};
+    if (hubUrlParam && /^https?:\/\//i.test(hubUrlParam)) agyExtraEnv.AGENT_CORD_HUB_URL = hubUrlParam;
+    if (workerNodeParam) agyExtraEnv.AGENT_CORD_WORKER_NODE = workerNodeParam;
+
     const launch = resolveNodeScriptSpawn(agyBin, args);
     const agyProc = spawn(launch.cmd, launch.args, {
       cwd: existsSync(reqCwd) ? reqCwd : DEFAULT_CWD,
-      env: { ...process.env },
+      env: buildChildEnv(agyExtraEnv),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
