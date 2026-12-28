@@ -363,141 +363,192 @@
 
       <!-- 4. Right Member / Node / Channel Inspector Sidebar -->
       <aside id="member-sidebar" class="member-sidebar" aria-label="참여자 및 채널 설정">
+        <div id="sidebar-tabs" class="sidebar-tabs" role="tablist" aria-label="사이드바 보기 전환">
+          <button type="button" class="sidebar-tab active" data-sidebar-tab="nodes" role="tab" aria-selected="true">👥 참여 · 노드</button>
+          <button type="button" class="sidebar-tab" data-sidebar-tab="settings" role="tab" aria-selected="false">⚙️ 방 설정</button>
+        </div>
         <div class="member-scroll">
-          <section class="member-group usage-sidebar-group" aria-label="계정 사용량 및 쿼터">
-            <div class="usage-sidebar-head">
-              <h3 class="member-group-title" style="margin:0">계정 사용량 · 쿼터</h3>
-              <div class="usage-sidebar-actions">
-                <button type="button" id="btn-sidebar-usage-refresh" class="usage-mini-icon-btn" title="실시간 쿼터 새로고침" aria-label="실시간 쿼터 새로고침">↻</button>
-                <button type="button" id="btn-sidebar-usage-open" class="link-btn">상세</button>
+          <!-- Tab 1: Nodes, Orchestrator, Models, External MCP, Usage -->
+          <div id="sidebar-pane-nodes" class="sidebar-pane">
+            <section id="sec-sidebar-orch" class="member-group hidden">
+              <div class="inspector-head-row">
+                <h3 class="member-group-title" style="margin:0">🧭 이 방의 설계자</h3>
+                <button type="button" id="btn-jump-orch-settings" class="link-btn">교체</button>
               </div>
-            </div>
-            <div id="sidebar-usage-list" class="usage-sidebar-list"></div>
-          </section>
-          <section class="member-group"><h3 id="ai-title" class="member-group-title"></h3><div class="member-list" id="ai-list"></div></section>
-          <section class="member-group">
-            <h3 class="member-group-title">오케스트레이터</h3>
-            <div id="member-orchestrators" class="member-list"></div>
-          </section>
+              <div id="member-channel-orch" class="member-list"></div>
+            </section>
 
-          <section class="member-group">
-            <h3 class="member-group-title">실행 노드</h3>
-            <div id="member-nodes" class="member-list"></div>
-          </section>
+            <section class="member-group">
+              <div class="inspector-head-row">
+                <h3 class="member-group-title" style="margin:0">🖥️ 실행 PC · 노드</h3>
+                <span class="sidebar-mini-hint">@ 클릭 시 호출</span>
+              </div>
+              <div id="member-nodes" class="member-list"></div>
+            </section>
 
-          <section class="member-group inspector-group">
-            <div class="inspector-head-row">
-              <h3 class="member-group-title" style="margin:0">현재 채널 설정</h3>
-              <button type="button" id="btn-ins-edit-models" class="link-btn">모델 선택</button>
-            </div>
-            <form id="inspector-form" class="inspector-form">
-              <label class="field">
-                <span>대상 노드</span>
-                <select id="ins-node">
-                  <option value="mac">MAC — macOS</option>
-                  <option value="win">WIN — Windows</option>
-                  <option value="linux">LNX — Linux</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>작업 경로 (cwd)</span>
-                <input id="ins-cwd" type="text" placeholder="/path/to/project" />
-              </label>
-              <div class="field">
-                <span>활성 모델</span>
-                <div id="ins-models-box" class="ins-models-box"></div>
+            <section class="member-group">
+              <div class="inspector-head-row">
+                <h3 id="ai-title" class="member-group-title" style="margin:0"></h3>
+                <button type="button" id="btn-ins-edit-models-quick" class="link-btn">변경</button>
               </div>
-              <div class="field-row">
-                <label class="field">
-                  <span>Effort</span>
-                  <select id="ins-effort">
-                    <option value="low">low</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                    <option value="xhigh">xhigh</option>
-                    <option value="max">max</option>
-                    <option value="ultra">ultra</option>
-                    <option value="persistent">persistent</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>승인 정책</span>
-                  <select id="ins-approval">
-                    <option value="on-request">필요 시 승인 요청</option>
-                    <option value="never">자동 승인 (묻지 않음)</option>
-                    <option value="untrusted">미신뢰 명령만 승인</option>
-                  </select>
-                </label>
-              </div>
-              <label class="field">
-                <span>Codex Fast 모드</span>
-                <select id="ins-fast">
-                  <option value="default">표준 속도 (OFF)</option>
-                  <option value="fast">⏩ Fast 모드 (ON · 1.5–2x)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>오토 GOAL (끝까지 자동 검증)</span>
-                <select id="ins-auto-goal">
-                  <option value="off">꺼짐 (/goal 입력 시만 실행)</option>
-                  <option value="on">🎯 켜짐 (모든 메시지 자율 완료·독립 검증)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>그룹채팅 맥락 공유 (멀티 모델)</span>
-                <select id="ins-group-sync">
-                  <option value="on">💬 켜짐 (타 모델 직전 발언 자동 공유)</option>
-                  <option value="off">꺼짐 (독립 블라인드 비교)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>트리거 모드</span>
-                <select id="ins-trigger-mode">
-                  <option value="always">항상 AI 응답 (기본)</option>
-                  <option value="mention">💬 단톡방 · @멘션 시 AI 응답</option>
-                </select>
-              </label>
-              <div class="ins-orch-box">
-                <div class="ins-orch-head">
-                  <span>🧭 설계자 (Orchestrator) 지정</span>
-                  <button type="button" id="btn-ins-orch-clear" class="link-btn hidden">해제</button>
-                </div>
-                <label class="field">
-                  <span>설계자 노드</span>
-                  <select id="ins-orch-node">
-                    <option value="">지정 안 함</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>설계자 모델</span>
-                  <select id="ins-orch-model"></select>
-                </label>
-                <label class="field">
-                  <span>표시 라벨 (선택)</span>
-                  <input id="ins-orch-label" type="text" placeholder="예: Architect" maxlength="48" />
-                </label>
-                <label class="field">
-                  <span>역할 지침 (선택)</span>
-                  <textarea id="ins-orch-instructions" rows="2" placeholder="예: 계획을 세우고 워커 노드에 작업을 분배하세요."></textarea>
-                </label>
-                <div class="ins-orch-actions">
-                  <button type="button" id="btn-ins-orch-save" class="btn btn-secondary btn-sm">설계자 지정/저장</button>
+              <div class="member-list" id="ai-list"></div>
+            </section>
+
+            <details class="member-group sidebar-fold">
+              <summary class="member-group-title sidebar-fold-summary">외부 클라이언트 (MCP)</summary>
+              <div id="member-orchestrators" class="member-list" style="margin-top:8px"></div>
+            </details>
+
+            <section class="member-group usage-sidebar-group" aria-label="계정 사용량 및 쿼터">
+              <div class="usage-sidebar-head">
+                <h3 class="member-group-title" style="margin:0">계정 사용량 · 쿼터</h3>
+                <div class="usage-sidebar-actions">
+                  <button type="button" id="btn-sidebar-usage-refresh" class="usage-mini-icon-btn" title="실시간 쿼터 새로고침" aria-label="실시간 쿼터 새로고침">↻</button>
+                  <button type="button" id="btn-sidebar-usage-open" class="link-btn">상세</button>
                 </div>
               </div>
-              <label class="field">
-                <span>채널 주제</span>
-                <input id="ins-topic" type="text" placeholder="채널 설명" />
-              </label>
-              <div class="inspector-meta" title="클릭하여 복사">
-                <span>Thread ID:</span>
-                <code id="ins-thread-id" class="copyable-code">미생성</code>
-              </div>
-              <div class="inspector-actions">
-                <button type="submit" class="btn btn-primary btn-sm">설정 저장</button>
-                <button type="button" id="btn-delete-channel" class="btn btn-ghost-danger btn-sm">채널 삭제</button>
-              </div>
-            </form>
-          </section>
+              <div id="sidebar-usage-list" class="usage-sidebar-list"></div>
+            </section>
+          </div>
+
+          <!-- Tab 2: Clean Mode-Aware Channel Settings -->
+          <div id="sidebar-pane-settings" class="sidebar-pane hidden">
+            <section class="member-group inspector-group">
+              <form id="inspector-form" class="inspector-form">
+                <!-- 1. Room Type Switcher -->
+                <div class="ins-card">
+                  <div class="ins-card-title">1. 방 운영 방식</div>
+                  <div class="ins-mode-seg" role="group" aria-label="방 운영 방식">
+                    <button type="button" class="ins-mode-btn" data-trigger-btn="always">🖥️ 1:1 단일 PC</button>
+                    <button type="button" class="ins-mode-btn" data-trigger-btn="mention">💬 멀티 PC 단톡</button>
+                  </div>
+                  <select id="ins-trigger-mode" class="hidden" aria-hidden="true">
+                    <option value="always">항상 AI 응답 (기본)</option>
+                    <option value="mention">💬 단톡방 · @멘션 시 AI 응답</option>
+                  </select>
+                  <div id="ins-mode-desc" class="ins-mode-desc"></div>
+                </div>
+
+                <!-- 2. Orchestrator Designation -->
+                <div class="ins-orch-box">
+                  <div class="ins-orch-head">
+                    <span>2. 🧭 설계자 (Orchestrator)</span>
+                    <button type="button" id="btn-ins-orch-clear" class="link-btn hidden">해제</button>
+                  </div>
+                  <label class="field">
+                    <span>설계자 실행 PC</span>
+                    <select id="ins-orch-node">
+                      <option value="">지정 안 함</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>설계자 내부 모델</span>
+                    <select id="ins-orch-model"></select>
+                  </label>
+                  <label class="field">
+                    <span>표시 이름 (선택)</span>
+                    <input id="ins-orch-label" type="text" placeholder="예: 설계자, Architect" maxlength="48" />
+                  </label>
+                  <label class="field">
+                    <span>역할 지침 (선택)</span>
+                    <textarea id="ins-orch-instructions" rows="2" placeholder="예: 계획을 세우고 워커 노드에 작업을 분배하세요."></textarea>
+                  </label>
+                  <div class="ins-orch-actions">
+                    <button type="button" id="btn-ins-orch-save" class="btn btn-secondary btn-sm">설계자 즉시 반영</button>
+                  </div>
+                </div>
+
+                <!-- 3. Primary / Fallback Node & CWD (collapses cleanly in multi-PC mention rooms) -->
+                <details id="ins-primary-node-fold" class="ins-card ins-fold" open>
+                  <summary id="ins-primary-node-summary" class="ins-card-title ins-fold-summary">3. 실행 대상 PC · 작업 경로</summary>
+                  <div class="ins-fold-body">
+                    <label class="field">
+                      <span id="ins-node-label">대상 노드</span>
+                      <select id="ins-node">
+                        <option value="mac">MAC — macOS</option>
+                        <option value="win">WIN — Windows</option>
+                        <option value="linux">LNX — Linux</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>기본 작업 경로 (cwd)</span>
+                      <input id="ins-cwd" type="text" placeholder="/path/to/project" />
+                    </label>
+                    <div class="field">
+                      <div class="inspector-head-row" style="margin-bottom:2px">
+                        <span>기본 활성 모델</span>
+                        <button type="button" id="btn-ins-edit-models" class="link-btn">모델 선택</button>
+                      </div>
+                      <div id="ins-models-box" class="ins-models-box"></div>
+                    </div>
+                  </div>
+                </details>
+
+                <!-- 4. Advanced Execution Options -->
+                <details class="ins-card ins-fold">
+                  <summary class="ins-card-title ins-fold-summary">4. 실행 · 고급 옵션 (Effort · 승인 · Fast)</summary>
+                  <div class="ins-fold-body">
+                    <div class="field-row">
+                      <label class="field">
+                        <span>Effort</span>
+                        <select id="ins-effort">
+                          <option value="low">low</option>
+                          <option value="medium">medium</option>
+                          <option value="high">high</option>
+                          <option value="xhigh">xhigh</option>
+                          <option value="max">max</option>
+                          <option value="ultra">ultra</option>
+                          <option value="persistent">persistent</option>
+                        </select>
+                      </label>
+                      <label class="field">
+                        <span>승인 정책</span>
+                        <select id="ins-approval">
+                          <option value="on-request">필요 시 승인</option>
+                          <option value="never">자동 승인</option>
+                          <option value="untrusted">미신뢰만 승인</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label class="field">
+                      <span>Codex Fast 모드</span>
+                      <select id="ins-fast">
+                        <option value="default">표준 속도 (OFF)</option>
+                        <option value="fast">⏩ Fast 모드 (ON · 1.5–2x)</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>오토 GOAL (자율 완료 루프)</span>
+                      <select id="ins-auto-goal">
+                        <option value="off">꺼짐 (/goal 입력 시만)</option>
+                        <option value="on">🎯 켜짐 (모든 메시지 자율 검증)</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>멀티 모델 맥락 공유</span>
+                      <select id="ins-group-sync">
+                        <option value="on">💬 켜짐 (타 모델 발언 공유)</option>
+                        <option value="off">꺼짐 (독립 블라인드 비교)</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>채널 주제</span>
+                      <input id="ins-topic" type="text" placeholder="채널 설명" />
+                    </label>
+                    <div class="inspector-meta" title="클릭하여 복사">
+                      <span>Thread ID:</span>
+                      <code id="ins-thread-id" class="copyable-code">미생성</code>
+                    </div>
+                  </div>
+                </details>
+
+                <div class="inspector-actions">
+                  <button type="submit" class="btn btn-primary btn-sm">전체 설정 저장</button>
+                  <button type="button" id="btn-delete-channel" class="btn btn-ghost-danger btn-sm">채널 삭제</button>
+                </div>
+              </form>
+            </section>
+          </div>
         </div>
       </aside>
     </div>

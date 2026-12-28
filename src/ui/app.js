@@ -1586,10 +1586,19 @@ function syncNodeSelectOptions() {
   if (!state.nodes || state.nodes.length === 0) return;
   const html = state.nodes
     .map((n) => {
-      const code = (n.short || n.id || '').toUpperCase();
-      const label = n.label || n.id;
-      const suffix = n.enabled === false ? ' (비활성)' : n.transport === 'stdio' ? ' · 로컬' : '';
-      return `<option value="${esc(n.id)}">${esc(code)} — ${esc(label)}${esc(suffix)}</option>`;
+      const info = nodeIdentityInfo(n);
+      const namePart = info.owner
+        ? info.hostname
+          ? `${info.owner} · ${info.hostname}`
+          : info.owner
+        : info.label;
+      const suffix =
+        n.enabled === false
+          ? ' (비활성)'
+          : n.status === 'online'
+            ? ''
+            : ` (${n.status || '오프라인'})`;
+      return `<option value="${esc(n.id)}">[${esc(info.short)}] ${esc(namePart)} (@${esc(n.id)})${esc(suffix)}</option>`;
     })
     .join('');
   for (const selId of ['ins-node', 'new-ch-node', 'handoff-node', 'import-codex-node']) {
@@ -1611,6 +1620,50 @@ function syncNodeSelectOptions() {
       orchNodeSel.innerHTML = orchHtml;
       if (prev && state.nodes.some((n) => n.id === prev)) orchNodeSel.value = prev;
     }
+  }
+}
+
+let activeSidebarTab = 'nodes';
+
+function setSidebarTab(tab) {
+  const isAdmin = state.me?.isAdmin !== false;
+  const target = tab === 'settings' && isAdmin ? 'settings' : 'nodes';
+  activeSidebarTab = target;
+  document.querySelectorAll('[data-sidebar-tab]').forEach((btn) => {
+    const on = btn.dataset.sidebarTab === target;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', String(on));
+  });
+  $('sidebar-pane-nodes')?.classList.toggle('hidden', target !== 'nodes');
+  $('sidebar-pane-settings')?.classList.toggle('hidden', target !== 'settings');
+}
+
+function syncInspectorModeUi(mode) {
+  const isMention = mode === 'mention';
+  if ($('ins-trigger-mode')) $('ins-trigger-mode').value = isMention ? 'mention' : 'always';
+  document.querySelectorAll('[data-trigger-btn]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.triggerBtn === (isMention ? 'mention' : 'always'));
+  });
+  const desc = $('ins-mode-desc');
+  if (desc) {
+    desc.textContent = isMention
+      ? '그냥 입력하면 일반 채팅이고, @노드 또는 @orchestrator 멘션 시에만 해당 PC가 동시 응답합니다.'
+      : '모든 입력이 아래 실행 대상 PC의 활성 모델로 바로 전송되는 1:1 작업방입니다.';
+  }
+  const fold = $('ins-primary-node-fold');
+  const summary = $('ins-primary-node-summary');
+  const nodeLbl = $('ins-node-label');
+  if (summary) {
+    summary.textContent = isMention
+      ? '3. 기본 폴백 PC · 경로 (단톡방은 @멘션 우선)'
+      : '3. 실행 대상 PC · 작업 경로';
+  }
+  if (nodeLbl) {
+    nodeLbl.textContent = isMention ? '기본 폴백 PC (노드 미지정 시)' : '실행 대상 PC';
+  }
+  if (fold && fold.dataset.lastMode !== (isMention ? 'mention' : 'always')) {
+    fold.dataset.lastMode = isMention ? 'mention' : 'always';
+    fold.open = !isMention;
   }
 }
 
@@ -2174,7 +2227,10 @@ function renderHeaderAndInspector() {
   if ($('ins-fast')) $('ins-fast').value = fastOn ? 'fast' : 'default';
   if ($('ins-auto-goal')) $('ins-auto-goal').value = ch.autoGoal ? 'on' : 'off';
   if ($('ins-group-sync')) $('ins-group-sync').value = ch.groupSync !== false ? 'on' : 'off';
-  if ($('ins-trigger-mode')) $('ins-trigger-mode').value = ch.triggerMode === 'mention' ? 'mention' : 'always';
+  syncInspectorModeUi(ch.triggerMode === 'mention' ? 'mention' : 'always');
+  const settingsTabBtn = document.querySelector('[data-sidebar-tab="settings"]');
+  if (settingsTabBtn) settingsTabBtn.classList.toggle('hidden', state.me?.isAdmin === false);
+  if (state.me?.isAdmin === false && activeSidebarTab === 'settings') setSidebarTab('nodes');
   if ($('ins-orch-node')) {
     const orchNode = ch.orchestrator?.nodeId || '';
     $('ins-orch-node').value = orchNode;
@@ -4235,32 +4291,41 @@ function renderMemberSidebar() {
   ];
 
   const ch = getActiveChannel();
-  const orchBannerHtml =
-    ch?.orchestrator && ch.orchestrator.model
-      ? (() => {
-          const oInfo = nodeIdentityInfo(ch.orchestrator.nodeId);
-          const oName = ch.orchestrator.label || '설계자';
-          return `
-            <div class="member-row member-orch-row" data-member-mention="orchestrator" title="클릭하여 @orchestrator 멘션 삽입">
-              <div class="member-avatar-wrap">
-                ${modelAvatar(ch.orchestrator.model, 'avatar-sm')}
-                <span class="member-dot status-${esc(oInfo.node?.status || 'online')}"></span>
-              </div>
-              <div class="member-info">
-                <div class="member-name">${esc(oName)} <span class="role-tag tag-orch">🧭 설계자</span></div>
-                <div class="member-sub">${esc(oInfo.short)} · ${esc(modelShortLabel(ch.orchestrator.model))} · @orchestrator</div>
-              </div>
-              <button type="button" class="member-mention-btn" data-member-mention="orchestrator" title="@orchestrator 입력">@</button>
-            </div>
-          `;
-        })()
-      : '';
+  const orchSec = $('sec-sidebar-orch');
+  const orchListEl = $('member-channel-orch');
+  if (orchSec && orchListEl) {
+    const hasOrch = Boolean(ch?.orchestrator && ch.orchestrator.model);
+    orchSec.classList.toggle('hidden', !hasOrch);
+    if (hasOrch) {
+      const oInfo = nodeIdentityInfo(ch.orchestrator.nodeId);
+      const oName = ch.orchestrator.label || '설계자';
+      orchListEl.innerHTML = `
+        <div class="member-row member-orch-row" data-member-mention="orchestrator" title="클릭하여 @orchestrator 멘션 삽입">
+          <div class="member-avatar-wrap">
+            ${modelAvatar(ch.orchestrator.model, 'avatar-sm')}
+            <span class="member-dot status-${esc(oInfo.node?.status || 'online')}"></span>
+          </div>
+          <div class="member-info">
+            <div class="member-name">${esc(oName)} <span class="role-tag tag-orch">🧭 설계자</span></div>
+            <div class="member-sub">${esc(oInfo.short)} · ${esc(modelShortLabel(ch.orchestrator.model))} · @orchestrator</div>
+          </div>
+          <button type="button" class="member-mention-btn" data-member-mention="orchestrator" title="@orchestrator 입력">@</button>
+        </div>
+      `;
+      orchListEl.querySelectorAll('[data-member-mention]').forEach((el) => {
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          insertQuickMention(el.dataset.memberMention);
+        });
+      });
+    } else {
+      orchListEl.innerHTML = '';
+    }
+  }
 
-  $('member-orchestrators').innerHTML =
-    orchBannerHtml +
-    orchs
-      .map(
-        (o) => `
+  $('member-orchestrators').innerHTML = orchs
+    .map(
+      (o) => `
       <div class="member-row" data-kind="${esc(o.kind)}">
         <div class="member-avatar-wrap">
           ${o.avatarHtml}
@@ -4272,30 +4337,22 @@ function renderMemberSidebar() {
         </div>
       </div>
     `
-      )
-      .join('');
-
-  $('member-orchestrators')
-    .querySelectorAll('[data-member-mention]')
-    .forEach((el) => {
-      el.addEventListener('click', (e) => {
-        e.stopPropagation();
-        insertQuickMention(el.dataset.memberMention);
-      });
-    });
+    )
+    .join('');
 
   $('member-nodes').innerHTML = state.nodes
     .map((n) => {
       const info = nodeIdentityInfo(n);
       const cCnt = n.codexModelsCount ?? 0;
       const aCnt = n.agyModelsCount ?? 0;
+      const isPrimary = ch && ch.nodeId === n.id;
       const statusText =
         n.status === 'online'
           ? `온라인${n.latencyMs != null ? ` · ${n.latencyMs}ms` : ''} · Codex ${cCnt}${aCnt ? ` · AGY ${aCnt}` : ''}`
           : n.lastError || n.status;
       const hostSub = info.hostname && info.hostname !== info.primaryName ? `${info.hostname} · ` : '';
       return `
-        <div class="member-row member-node-row" style="--node-accent:${info.color}" title="${esc(`${info.label} (@${n.id}) — Codex: ${n.codexStatus || n.status} (${cCnt}), AGY: ${n.agyStatus || 'offline'} (${aCnt})`)}">
+        <div class="member-row member-node-row ${isPrimary ? 'is-channel-primary' : ''}" style="--node-accent:${info.color}" title="${esc(`${info.label} (@${n.id}) — Codex: ${n.codexStatus || n.status} (${cCnt}), AGY: ${n.agyStatus || 'offline'} (${aCnt})`)}">
           <div class="member-avatar-wrap">
             <div class="avatar avatar-sm member-node-avatar" style="border-color:${info.color}">${osIcon(n)}</div>
             <span class="member-dot status-${esc(n.status)}"></span>
@@ -4304,6 +4361,7 @@ function renderMemberSidebar() {
             <div class="member-name">
               <span class="member-node-short" style="background:color-mix(in srgb, ${info.color} 22%, transparent);color:${info.color}">${esc(info.short)}</span>
               <span class="member-node-title">${esc(info.primaryName)}</span>
+              ${isPrimary && ch.triggerMode !== 'mention' ? '<span class="role-tag tag-codex">기본</span>' : ''}
               <code class="member-node-handle">@${esc(n.id)}</code>
             </div>
             <div class="member-sub">${esc(hostSub + statusText)}</div>
@@ -7208,6 +7266,41 @@ function bindEvents() {
     const instructions = $('ins-orch-instructions')?.value.trim() || '';
     return { nodeId, model, label, instructions };
   };
+
+  document.querySelectorAll('[data-sidebar-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => setSidebarTab(btn.dataset.sidebarTab));
+  });
+  $('btn-jump-orch-settings')?.addEventListener('click', () => {
+    setSidebarTab('settings');
+    $('ins-orch-node')?.focus();
+  });
+  $('hdr-orch-pill')?.addEventListener('click', () => {
+    if (state.me?.isAdmin === false) return;
+    setSidebarTab('settings');
+    $('ins-orch-node')?.focus();
+  });
+  $('hdr-trigger-pill')?.addEventListener('click', () => {
+    if (state.me?.isAdmin === false) return;
+    setSidebarTab('settings');
+  });
+  $('btn-ins-edit-models-quick')?.addEventListener('click', () => {
+    state.modelPopoverOpen = true;
+    renderModelPopover();
+  });
+  document.querySelectorAll('[data-trigger-btn]').forEach((btn) => {
+    btn.addEventListener('click', () => syncInspectorModeUi(btn.dataset.triggerBtn));
+  });
+  $('ins-node')?.addEventListener('change', (e) => {
+    const targetNode = getNode(e.target.value);
+    const ch = getActiveChannel();
+    if (targetNode?.defaultCwd && ch && $('ins-cwd')) {
+      const prevNode = getNode(ch.nodeId);
+      const curCwd = $('ins-cwd').value.trim();
+      if (!curCwd || curCwd === prevNode?.defaultCwd) {
+        $('ins-cwd').value = targetNode.defaultCwd;
+      }
+    }
+  });
 
   $('ins-orch-node')?.addEventListener('change', (e) => {
     const nodeId = e.target.value;

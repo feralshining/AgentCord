@@ -7779,3 +7779,112 @@ body[data-fx='on'] .tag-streaming::before {
   border-radius: 8px;
   cursor: pointer;
 }
+
+
+/* --- Right Sidebar 2-Tab & Mode-Aware Settings --- */
+.sidebar-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(0, 0, 0, 0.12);
+  flex-shrink: 0;
+}
+.sidebar-tab {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted, #949ba4);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.sidebar-tab:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f2f3f5;
+}
+.sidebar-tab.active {
+  background: rgba(88, 101, 242, 0.22);
+  border-color: rgba(129, 140, 248, 0.55);
+  color: #ffffff;
+}
+.sidebar-pane.hidden {
+  display: none;
+}
+.sidebar-mini-hint {
+  font-size: 10.5px;
+  color: var(--text-muted, #949ba4);
+}
+.sidebar-fold-summary,
+.ins-fold-summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  user-select: none;
+}
+.sidebar-fold-summary::after,
+.ins-fold-summary::after {
+  content: '▾';
+  font-size: 11px;
+  color: var(--text-muted, #949ba4);
+  transition: transform 0.15s ease;
+}
+details:not([open]) > .sidebar-fold-summary::after,
+details:not([open]) > .ins-fold-summary::after {
+  transform: rotate(-90deg);
+}
+.ins-card {
+  padding: 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ins-card-title {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #e5e7eb;
+  letter-spacing: 0.01em;
+}
+.ins-fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.ins-mode-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.ins-mode-btn {
+  padding: 7px 6px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.22);
+  color: #b5bac1;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.ins-mode-btn.active {
+  background: rgba(88, 101, 242, 0.24);
+  border-color: rgba(129, 140, 248, 0.72);
+  color: #ffffff;
+}
+.ins-mode-desc {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted, #949ba4);
+}
+#hdr-orch-pill,
+#hdr-trigger-pill {
+  cursor: pointer;
+}
