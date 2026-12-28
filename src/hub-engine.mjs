@@ -2589,7 +2589,13 @@ export class HubEngine extends EventEmitter {
         if (!ch.orchestrator) {
           throw new Error(`Channel "#${ch.slug}" has no orchestrator configured`);
         }
-        pushTarget(ch.orchestrator.nodeId, ch.orchestrator.model, ch.orchestrator);
+        const orchParticipant = participantMap.get(ch.orchestrator.nodeId);
+        pushTarget(
+          ch.orchestrator.nodeId,
+          ch.orchestrator.model,
+          ch.orchestrator,
+          orchParticipant?.cwd || null
+        );
       }
       if (mentions.hasAll) {
         const invitedEnabled = (ch.participants || []).filter((p) => this.config.nodes?.[p.nodeId]?.enabled);
