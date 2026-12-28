@@ -823,6 +823,59 @@ test('2-6. Scoped invites, WS isolation, cross-node parallel @nodeId, orchestrat
     ['win-a', 'win-b']
   );
 
+  // Per-orchestrator / per-participant effort + orchestrator.autoDispatch (1-hop worker auto-dispatch, loop-safe)
+  const autoDispatchPatch = await fetch(`${base}/api/channels/${roomAlpha.id}`, {
+    method: 'PATCH',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      effort: 'low',
+      participants: [
+        { nodeId: 'win-a', model: 'gpt-5.3-codex', effort: 'high', cwd: workDir },
+        { nodeId: 'win-b', model: 'gpt-5.2-codex', effort: 'low', cwd: workDir },
+      ],
+      orchestrator: {
+        nodeId: 'win-a',
+        model: 'gpt-5.3-codex',
+        effort: 'high',
+        autoDispatch: true,
+        label: 'Lead',
+      },
+    }),
+  });
+  assert.equal(autoDispatchPatch.status, 200);
+  const autoPatched = await autoDispatchPatch.json();
+  assert.equal(autoPatched.channel.orchestrator.effort, 'high');
+  assert.equal(autoPatched.channel.orchestrator.autoDispatch, true);
+  assert.equal(autoPatched.channel.participants.find((p) => p.nodeId === 'win-b').effort, 'low');
+
+  const beforeMsgs = (await (await fetch(`${base}/api/channels/${roomAlpha.id}/messages?limit=50`, { headers: adminHeaders })).json()).messages;
+  const beforeMaxSeq = beforeMsgs.reduce((acc, m) => Math.max(acc, m.seq || 0), 0);
+
+  // Trigger ONLY orchestrator (@Lead — user does NOT mention @win-b); mock Lead replies "@win-b ... (effort=high)" -> autoDispatch wakes win-b at effort=low!
+  const dispatchRes = await fetch(`${base}/api/channels/${roomAlpha.id}/send`, {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '@Lead MOCK_DISPATCH_NODE:win-b', wait: true }),
+  });
+  assert.equal(dispatchRes.status, 200);
+  const dispatchData = await dispatchRes.json();
+  assert.equal(dispatchData.status, 'completed');
+  assert.equal(dispatchData.replies.length, 1, 'initial turn must only run orchestrator');
+  assert.equal(dispatchData.replies[0].nodeId, 'win-a');
+  assert.match(dispatchData.replies[0].content, /effort=high/, 'orchestrator must run at its own high effort');
+
+  // Wait up to 4s for win-b's auto-dispatched reply to complete
+  let winBDispatched = null;
+  for (let i = 0; i < 40; i++) {
+    const afterMsgs = (await (await fetch(`${base}/api/channels/${roomAlpha.id}/messages?limit=50`, { headers: adminHeaders })).json()).messages;
+    const newer = afterMsgs.filter((m) => (m.seq || 0) > beforeMaxSeq);
+    winBDispatched = newer.find((m) => m.nodeId === 'win-b' && m.status === 'completed');
+    if (winBDispatched) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(winBDispatched, 'expected win-b to be auto-dispatched from orchestrator reply mentioning @win-b');
+  assert.match(winBDispatched.content, /effort=low/, 'worker must run at its own low effort');
+
   // Kick win-b from room-alpha
   const kickRes = await fetch(`${base}/api/channels/${roomAlpha.id}/participants/win-b`, {
     method: 'DELETE',

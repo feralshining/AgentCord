@@ -200,6 +200,25 @@ rl.on('line', (line) => {
     send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId, turn: { id: turnId, status: 'inProgress' } } });
 
     const run = async () => {
+      // Test helper: emit an explicit @node mention + effort tag to test 1-hop orchestrator autoDispatch & per-role effort
+      const dispMatch = promptText.match(/MOCK_DISPATCH_NODE:([a-z0-9_-]+)/i);
+      if (dispMatch && !promptText.includes('[Orchestrator (')) {
+        const outText = `@${dispMatch[1]} run assigned slice (effort=${effort})`;
+        send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: `msg-${turnId}`, delta: outText } });
+        send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text: outText } } });
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed', items: [] } } });
+        activeTurnsByThread.delete(threadId);
+        return;
+      }
+      if (promptText.includes('[Orchestrator (')) {
+        const outText = `worker-ack (effort=${effort})`;
+        send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: `msg-${turnId}`, delta: outText } });
+        send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text: outText } } });
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed', items: [] } } });
+        activeTurnsByThread.delete(threadId);
+        return;
+      }
+
       // Handle Hub's read-only ephemeral context compression turns
       if (promptText.includes('[CONTEXT COMPRESSION HANDOFF')) {
         const compressed = [

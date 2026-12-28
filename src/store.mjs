@@ -146,6 +146,10 @@ export function normalizeOrchestrator(value) {
     nodeId,
     model,
   };
+  if (value.effort !== undefined && value.effort !== null) {
+    const effort = String(value.effort).trim().toLowerCase();
+    if (['low', 'medium', 'high', 'xhigh'].includes(effort)) out.effort = effort;
+  }
   if (value.label !== undefined && value.label !== null) {
     const label = String(value.label).trim().slice(0, 64);
     if (label) out.label = label;
@@ -156,6 +160,9 @@ export function normalizeOrchestrator(value) {
   }
   if (value.autoRoute !== undefined) {
     out.autoRoute = Boolean(value.autoRoute);
+  }
+  if (value.autoDispatch !== undefined) {
+    out.autoDispatch = Boolean(value.autoDispatch);
   }
   return out;
 }
@@ -172,6 +179,10 @@ export function normalizeParticipants(raw) {
     const entry = { nodeId };
     if (item.model !== undefined && item.model !== null && String(item.model).trim()) {
       entry.model = String(item.model).trim();
+    }
+    if (item.effort !== undefined && item.effort !== null) {
+      const effort = String(item.effort).trim().toLowerCase();
+      if (['low', 'medium', 'high', 'xhigh'].includes(effort)) entry.effort = effort;
     }
     if (item.cwd !== undefined && item.cwd !== null && String(item.cwd).trim()) {
       entry.cwd = String(item.cwd).trim();

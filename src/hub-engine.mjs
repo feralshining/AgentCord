@@ -1051,9 +1051,11 @@ export class HubEngine extends EventEmitter {
     const normalized = normalizeOrchestrator({
       nodeId,
       model,
+      effort: raw.effort,
       label: raw.label,
       instructions: raw.instructions,
       autoRoute: raw.autoRoute,
+      autoDispatch: raw.autoDispatch,
     });
     if (!normalized) throw new Error('Invalid orchestrator configuration');
     return normalized;
@@ -1357,7 +1359,8 @@ export class HubEngine extends EventEmitter {
     let hasAll = false;
     let hasOrchestrator = false;
 
-    const re = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9._:-]{0,63})/g;
+    const orchLabel = String(ch?.orchestrator?.label || '').trim().toLowerCase();
+    const re = /(?:^|[\s([{"'`])@([\p{L}\p{N}][\p{L}\p{N}._:-]{0,63})/gu;
     for (const m of raw.matchAll(re)) {
       const token = String(m[1] || '').replace(/[.,!?;:]+$/, '');
       const lower = token.toLowerCase();
@@ -1366,7 +1369,7 @@ export class HubEngine extends EventEmitter {
         hasAll = true;
         continue;
       }
-      if (lower === 'orchestrator') {
+      if (lower === 'orchestrator' || (orchLabel && lower === orchLabel)) {
         hasOrchestrator = true;
         continue;
       }
@@ -1721,6 +1724,7 @@ export class HubEngine extends EventEmitter {
     targetNodeId = null,
     targetModel,
     orchestratorRole = null,
+    isAutoDispatched = false,
     cwdOverride = null,
     message,
     batchId,
@@ -1842,6 +1846,8 @@ export class HubEngine extends EventEmitter {
       authorId: codexMsg.authorId,
       authorName: codexMsg.authorName,
       authorKind: codexMsg.authorKind,
+      orchestratorRole: orchestratorRole || null,
+      isAutoDispatched: Boolean(isAutoDispatched),
       threadId,
       turnId: null,
       messageId: codexMsg.id,
@@ -2064,6 +2070,7 @@ export class HubEngine extends EventEmitter {
     targetNodeId = null,
     targetModel,
     orchestratorRole = null,
+    isAutoDispatched = false,
     cwdOverride = null,
     message,
     batchId,
@@ -2131,6 +2138,8 @@ export class HubEngine extends EventEmitter {
       authorId: agyMsg.authorId,
       authorName: agyMsg.authorName,
       authorKind: agyMsg.authorKind,
+      orchestratorRole: orchestratorRole || null,
+      isAutoDispatched: Boolean(isAutoDispatched),
       resolvedSlug,
       threadId: existingConvId,
       turnId: `agy-${randomUUID().slice(0, 8)}`,
@@ -2569,16 +2578,22 @@ export class HubEngine extends EventEmitter {
 
     const effectiveTargets = activeMode === 'goal' ? [targetModels[0]] : targetModels;
 
-    // Build concrete execution plan: array of { nodeId, model, orchestratorRole, cwd }
+    // Build concrete execution plan: array of { nodeId, model, orchestratorRole, cwd, effort }
     const executionPlan = [];
     const seenPlanKeys = new Set();
     const participantMap = new Map((ch.participants || []).map((p) => [p.nodeId, p]));
-    const pushTarget = (tNodeId, tModel, orchestratorRole = null, tCwd = null) => {
+    const pushTarget = (tNodeId, tModel, orchestratorRole = null, tCwd = null, tEffort = null) => {
       const cleanModel = normalizeModelId(tModel);
       const k = `${tNodeId}::${cleanModel}`;
       if (seenPlanKeys.has(k)) return;
       seenPlanKeys.add(k);
-      executionPlan.push({ nodeId: tNodeId, model: cleanModel, orchestratorRole, cwd: tCwd || null });
+      executionPlan.push({
+        nodeId: tNodeId,
+        model: cleanModel,
+        orchestratorRole,
+        cwd: tCwd || null,
+        effort: tEffort || null,
+      });
     };
 
     const isOrchestratorRequested = targetRole === 'orchestrator' || mentions.hasOrchestrator;
@@ -2594,7 +2609,8 @@ export class HubEngine extends EventEmitter {
           ch.orchestrator.nodeId,
           ch.orchestrator.model,
           ch.orchestrator,
-          orchParticipant?.cwd || null
+          orchParticipant?.cwd || null,
+          ch.orchestrator.effort || orchParticipant?.effort || null
         );
       }
       if (mentions.hasAll) {
@@ -2602,7 +2618,7 @@ export class HubEngine extends EventEmitter {
         if (invitedEnabled.length > 0) {
           for (const p of invitedEnabled) {
             const m = explicitModels ? targetModels[0] : p.model || ch.model || this.config.defaults.model;
-            pushTarget(p.nodeId, m, null, p.cwd || null);
+            pushTarget(p.nodeId, m, null, p.cwd || null, p.effort || null);
           }
         } else {
           const enabledIds = Object.values(this.config.nodes || {})
@@ -2617,7 +2633,7 @@ export class HubEngine extends EventEmitter {
         for (const nId of mentions.mentionedNodeIds) {
           const p = participantMap.get(nId);
           const m = explicitModels ? targetModels[0] : p?.model || ch.model || this.config.defaults.model;
-          pushTarget(nId, m, null, p?.cwd || null);
+          pushTarget(nId, m, null, p?.cwd || null, p?.effort || null);
         }
       }
     } else if (mentions.mentionedModels.length > 0 && ch.triggerMode === 'mention') {
@@ -2628,7 +2644,14 @@ export class HubEngine extends EventEmitter {
       !explicitModels &&
       !isSlashInvocation
     ) {
-      pushTarget(ch.orchestrator.nodeId, ch.orchestrator.model, ch.orchestrator);
+      const orchParticipant = participantMap.get(ch.orchestrator.nodeId);
+      pushTarget(
+        ch.orchestrator.nodeId,
+        ch.orchestrator.model,
+        ch.orchestrator,
+        orchParticipant?.cwd || null,
+        ch.orchestrator.effort || orchParticipant?.effort || null
+      );
     } else {
       for (const m of effectiveTargets) pushTarget(ch.nodeId, m, null);
     }
@@ -2800,7 +2823,7 @@ export class HubEngine extends EventEmitter {
     const replies = await Promise.all(
       executionPlan.map((planTarget, idx) => {
         const freshCh = this.store.getChannel(ch.id);
-        const { nodeId: targetNodeId, model: targetModel, orchestratorRole, cwd: targetCwd } = planTarget;
+        const { nodeId: targetNodeId, model: targetModel, orchestratorRole, cwd: targetCwd, effort: targetEffort } = planTarget;
         const catalog = this.getModelCatalog(targetNodeId);
         let modelPrompt = promptBody;
         if (resolvedSkill) {
@@ -2818,7 +2841,7 @@ export class HubEngine extends EventEmitter {
           });
         }
         const effectivePrompt = `${replyPrefix}${modelPrompt}`;
-        const effortOverride = activeMode === 'boost' ? maxEffortForModel(catalog, targetModel) : null;
+        const effortOverride = activeMode === 'boost' ? maxEffortForModel(catalog, targetModel) : targetEffort || null;
         const carryover = activeMode === 'tldr' ? '' : historyCarryover;
         const groupDelta =
           activeMode === 'tldr'
@@ -5277,6 +5300,9 @@ export class HubEngine extends EventEmitter {
       }
     } else if (finalStatus === 'completed') {
       this._scheduleQueueDrain(turnState.channelId, 260);
+      if (turnState.orchestratorRole?.autoDispatch && !turnState.isAutoDispatched && content.trim()) {
+        this._scheduleOrchestratorAutoDispatch(turnState, content);
+      }
     }
     this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(turnState.channelId)));
     this._scheduleUsageRefresh(1800, { force: true });
@@ -5290,6 +5316,97 @@ export class HubEngine extends EventEmitter {
       tokenUsage: turnState.tokenUsage,
       errorInfo: resolvedErr,
     });
+  }
+
+  _scheduleOrchestratorAutoDispatch(turnState, content) {
+    if (this._stopped) return;
+    const ch = this.store.getChannel(turnState.channelId);
+    if (!ch || ch.triggerMode !== 'mention') return;
+    const mentions = this._parseMessageMentions(content, ch);
+    const participantMap = new Map((ch.participants || []).map((p) => [p.nodeId, p]));
+    let targetNodeIds = [];
+    if (mentions.hasAll) {
+      const invited = (ch.participants || [])
+        .map((p) => p.nodeId)
+        .filter((nId) => nId !== turnState.nodeId && this.config.nodes?.[nId]?.enabled);
+      targetNodeIds = invited.length
+        ? invited
+        : Object.values(this.config.nodes || {})
+            .filter((n) => n.enabled && n.id !== turnState.nodeId)
+            .map((n) => n.id);
+    } else if (mentions.mentionedNodeIds.length > 0) {
+      targetNodeIds = mentions.mentionedNodeIds.filter(
+        (nId) => nId !== turnState.nodeId && this.config.nodes?.[nId]?.enabled
+      );
+    }
+    const uniqueNodes = [...new Set(targetNodeIds)];
+    if (uniqueNodes.length === 0) return;
+
+    const timer = setTimeout(() => {
+      this._dispatchOrchestratorWorkers(ch.id, turnState, content, uniqueNodes).catch(() => {});
+    }, 150);
+    timer.unref?.();
+  }
+
+  async _dispatchOrchestratorWorkers(channelId, orchTurnState, orchContent, targetNodeIds) {
+    if (this._stopped) return;
+    const freshCh = this.store.getChannel(channelId);
+    if (!freshCh) return;
+    const participantMap = new Map((freshCh.participants || []).map((p) => [p.nodeId, p]));
+    const batchId = targetNodeIds.length > 1 ? randomUUID() : null;
+    const orchMsg = this.store.getMessage(orchTurnState.messageId);
+    const seenSeq = orchMsg?.seq || null;
+    const promptForWorkers = `[Orchestrator (${orchTurnState.authorName}) Dispatch]\n${orchContent}`;
+
+    await Promise.allSettled(
+      targetNodeIds.map(async (targetNodeId) => {
+        const p = participantMap.get(targetNodeId);
+        const targetModel = normalizeModelId(p?.model || freshCh.model || this.config.defaults.model);
+        const targetCwd = p?.cwd || null;
+        const targetEffort = p?.effort || null;
+        const turnKey = this._turnKey(freshCh.id, targetModel, targetNodeId);
+        if (this.activeTurns.has(turnKey)) return;
+
+        if (isAgyModelId(targetModel)) {
+          const agyClient = this.agyNodes.get(targetNodeId);
+          if (!agyClient) return;
+          await agyClient.ensureReady();
+          return this._runSingleAgyTurn({
+            ch: freshCh,
+            agyClient,
+            targetNodeId,
+            targetModel,
+            orchestratorRole: null,
+            isAutoDispatched: true,
+            cwdOverride: targetCwd,
+            message: promptForWorkers,
+            batchId,
+            wait: false,
+            timeoutMs: 600_000,
+            effortOverride: targetEffort,
+            seenSeq,
+          });
+        }
+        const nodeClient = this.nodes.get(targetNodeId);
+        if (!nodeClient) return;
+        await nodeClient.ensureReady();
+        return this._runSingleCodexTurn({
+          ch: freshCh,
+          nodeClient,
+          targetNodeId,
+          targetModel,
+          orchestratorRole: null,
+          isAutoDispatched: true,
+          cwdOverride: targetCwd,
+          message: promptForWorkers,
+          batchId,
+          wait: false,
+          timeoutMs: 600_000,
+          effortOverride: targetEffort,
+          seenSeq,
+        });
+      })
+    );
   }
 
   _handleCodexNotification({ nodeId, method, params }) {
