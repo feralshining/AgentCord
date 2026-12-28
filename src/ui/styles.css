@@ -8327,6 +8327,38 @@ details:not([open]) > .ins-fold-summary::after {
 .hdr-trigger-pill {
   flex-shrink: 0;
 }
+#active-node-pill {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+.chat-header-left {
+  position: relative;
+  z-index: 3;
+}
+.model-picker-anchor {
+  flex-shrink: 0;
+}
+@container chat-main (max-width: 1020px) {
+  .channel-heading {
+    max-width: 120px;
+  }
+  #active-node-pill {
+    display: none;
+  }
+  .hdr-pill-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+}
+@container chat-main (max-width: 920px) {
+  #hdr-sandbox,
+  #btn-zen-mode {
+    display: none;
+  }
+}
 @media (max-width: 760px) {
   #hdr-trigger-pill,
   #hdr-orch-pill {
