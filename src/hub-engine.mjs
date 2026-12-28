@@ -2613,7 +2613,32 @@ export class HubEngine extends EventEmitter {
     }
 
     const explicitModels = Array.isArray(models) && models.length > 0 ? models : model ? [model] : null;
-    const targetModels = normalizeTargetModels(explicitModels || ch.models, ch.model);
+    let targetModels = normalizeTargetModels(explicitModels || ch.models, ch.model);
+
+    if (activeMode === 'relay' && targetModels.length < 2) {
+      const relayCandidates = [...targetModels];
+      const addModel = (m) => {
+        if (!m) return;
+        const norm = normalizeModelId(m);
+        if (norm && !relayCandidates.includes(norm)) relayCandidates.push(norm);
+      };
+      for (const m of mentions.mentionedModels || []) addModel(m);
+      if (relayCandidates.length < 2) {
+        const pMap = new Map((ch.participants || []).map((p) => [p.nodeId, p]));
+        for (const nId of mentions.mentionedNodeIds || []) {
+          const p = pMap.get(nId);
+          addModel(p?.model || (nId === ch.nodeId ? ch.model : null));
+        }
+      }
+      if (relayCandidates.length < 2 && (ch.participants || []).length > 0) {
+        for (const p of ch.participants) {
+          if (this.config.nodes?.[p.nodeId]?.enabled) addModel(p.model);
+        }
+      }
+      if (relayCandidates.length >= 2) {
+        targetModels = relayCandidates;
+      }
+    }
 
     if (activeMode === 'goal' && !promptBody) {
       throw new Error('목표를 입력해 주세요. 예: /goal 모든 테스트 통과 및 문서 갱신');
@@ -3718,11 +3743,17 @@ export class HubEngine extends EventEmitter {
             relay.round === 1
               ? this._computeGroupContextDelta(freshCh, priorMessages, currentModel, promptMsg.seq, targetModels)
               : '';
+          const agyResolved = isAgyModelId(currentModel)
+            ? this._resolveAgyTarget(freshCh.nodeId, currentModel, freshCh)
+            : null;
           const reply = isAgyModelId(currentModel)
             ? await this._runSingleAgyTurn({
                 ch: freshCh,
-                agyClient,
+                agyClient: this.agyNodes.get(agyResolved.nodeId) || agyClient,
                 targetModel: currentModel,
+                targetNodeId: agyResolved.nodeId,
+                cwdOverride: agyResolved.cwd,
+                effortOverride: agyResolved.effort,
                 message: roundPrompt,
                 batchId: null,
                 wait: true,

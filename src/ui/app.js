@@ -1114,6 +1114,46 @@ function langDotClass(language) {
   return '';
 }
 
+function copyText(text, successMsg = null) {
+  const str = String(text ?? '');
+  const finish = (ok) => {
+    if (ok) {
+      if (successMsg) toast(successMsg);
+      return true;
+    }
+    toast('클립보드 복사에 실패했습니다.', true);
+    return false;
+  };
+  const fallbackCopy = () => {
+    try {
+      const host = document.activeElement?.closest?.('dialog') || document.body;
+      const ta = document.createElement('textarea');
+      ta.value = str;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      host.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, str.length);
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    return navigator.clipboard
+      .writeText(str)
+      .then(() => finish(true))
+      .catch(() => finish(fallbackCopy()));
+  }
+  return Promise.resolve(finish(fallbackCopy()));
+}
+
 function flashCopiedButton(btn, originalLabel = '복사') {
   if (!btn) return;
   clearTimeout(btn._copyTimer);
@@ -3407,7 +3447,8 @@ function bindCodeBlocksInContainer(container, scopePrefix) {
     if (copyBtn) {
       copyBtn.onclick = () => {
         const code = wrap.querySelector('pre code')?.textContent || '';
-        navigator.clipboard?.writeText(code).then(() => {
+        copyText(code).then((ok) => {
+          if (!ok) return;
           flashCopiedButton(copyBtn, '복사');
           toast('코드를 복사했습니다.');
         });
@@ -3536,7 +3577,8 @@ function bindMessageDomInteractions(root) {
       const ch = getActiveChannel();
       const msg = (state.messagesByChannel.get(ch?.id) || []).find((m) => m.id === btn.dataset.msgCopy);
       if (msg) {
-        navigator.clipboard?.writeText(msg.content || '').then(() => {
+        copyText(msg.content || '').then((ok) => {
+          if (!ok) return;
           flashCopiedButton(btn, '복사');
           toast('메시지를 복사했습니다.');
         });
@@ -3660,7 +3702,8 @@ function bindMediaDomInteractions(root) {
       e.stopPropagation();
       const text = btn.dataset.copyPath || '';
       if (!text) return;
-      navigator.clipboard?.writeText(text).then(() => {
+      copyText(text).then((ok) => {
+        if (!ok) return;
         if (btn.classList.contains('md-img-copy-btn')) {
           flashCopiedButton(btn, '복사');
         } else {
@@ -6683,8 +6726,7 @@ function renderRemoteNodeCards() {
       try {
         const info = await api(`/api/remote-setup?nodeId=${encodeURIComponent(nodeId)}`);
         const cmd = info.command || (info.os === 'windows' ? info.windowsCommand : info.linuxCommand);
-        await navigator.clipboard?.writeText(cmd);
-        toast(`${nodeId.toUpperCase()} 설치 명령을 클립보드에 복사했습니다.`);
+        await copyText(cmd, `${nodeId.toUpperCase()} 설치 명령을 클립보드에 복사했습니다.`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -6987,7 +7029,8 @@ function bindEvents() {
   $('btn-reader-copy').addEventListener('click', () => {
     const msg = historyList().find((m) => m.id === state.readerMsgId);
     if (!msg) return;
-    navigator.clipboard?.writeText(msg.content || '').then(() => {
+    copyText(msg.content || '').then((ok) => {
+      if (!ok) return;
       flashCopiedButton($('btn-reader-copy'), '복사');
       toast('마크다운 원문을 복사했습니다.');
     });
@@ -6998,7 +7041,8 @@ function bindEvents() {
   $('btn-lightbox-close').addEventListener('click', closeLightbox);
   $('btn-lightbox-copy').addEventListener('click', () => {
     if (!activeLightboxRawTarget) return;
-    navigator.clipboard?.writeText(activeLightboxRawTarget).then(() => {
+    copyText(activeLightboxRawTarget).then((ok) => {
+      if (!ok) return;
       flashCopiedButton($('btn-lightbox-copy'), '경로 복사');
       toast('경로/URL을 복사했습니다.');
     });
@@ -7157,13 +7201,13 @@ function bindEvents() {
   document.querySelectorAll('[data-copy-target]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const text = $(btn.dataset.copyTarget)?.textContent || '';
-      navigator.clipboard?.writeText(text).then(() => toast('클립보드에 복사했습니다.'));
+      copyText(text, '클립보드에 복사했습니다.');
     });
   });
 
   $('ins-thread-id').addEventListener('click', () => {
     const v = $('ins-thread-id').dataset.copyVal;
-    if (v) navigator.clipboard?.writeText(v).then(() => toast('Thread ID를 복사했습니다.'));
+    if (v) copyText(v, 'Thread ID를 복사했습니다.');
   });
 
   $('btn-toggle-members').addEventListener('click', () => {
@@ -9083,18 +9127,12 @@ document.addEventListener('contextmenu', (e) => {
     if (linkInfo.copyPath) {
       items.push([
         '📋 경로 복사',
-        () =>
-          navigator.clipboard?.writeText(linkInfo.copyPath).then(() => {
-            toast('경로를 복사했습니다.');
-          }),
+        () => copyText(linkInfo.copyPath, '경로를 복사했습니다.'),
       ]);
     }
     items.push([
       '📋 링크 주소 복사',
-      () =>
-        navigator.clipboard?.writeText(linkInfo.url).then(() => {
-          toast('링크 주소를 복사했습니다.');
-        }),
+      () => copyText(linkInfo.url, '링크 주소를 복사했습니다.'),
     ]);
     menu({ x: e.clientX, y: e.clientY }, items, formatLinkMenuHeader(linkInfo.url, linkInfo.copyPath), 'link-menu');
     return;
@@ -9333,9 +9371,11 @@ function getCachedSkills(ch = getActiveChannel()) {
 }
 
 function fillComposerPrefix(prefix) {
-  input.value = prefix;
+  const lead = String(input.value || '').match(/^(?:@[\p{L}\p{N}][\p{L}\p{N}._:-]{0,63}\s+)+/u)?.[0] || '';
+  const next = `${lead}${prefix}`;
+  input.value = next;
   input.focus();
-  input.setSelectionRange(prefix.length, prefix.length);
+  input.setSelectionRange(next.length, next.length);
   input.dispatchEvent(new Event('input'));
 }
 
@@ -9815,7 +9855,10 @@ const commandRows = slashSpecs.map((s) => [
 ]);
 
 function runCommand(text) {
-  const m = /^\/([a-z][a-z0-9-]*)(?:\s+([\s\S]*))?$/i.exec(text);
+  const stripped = String(text || '')
+    .trim()
+    .replace(/^(?:@[\p{L}\p{N}][\p{L}\p{N}._:-]{0,63}\s+)+/u, '');
+  const m = /^\/([a-z][a-z0-9-]*)(?:\s+([\s\S]*))?$/i.exec(stripped);
   if (!m) return false;
   const key = m[1].toLowerCase();
   const arg = (m[2] || '').trim();
@@ -9881,8 +9924,8 @@ function suggest() {
     part = input.value.slice(0, pos);
   const mention = part.match(/(?:^|\s)(@[\p{L}\p{N}_:.-]*)$/u)?.[1];
   const dollarSkill = part.match(/^(\$[a-zA-Z0-9._-]*)$/)?.[1];
-  const slashSkill = part.match(/^\/skill\s+([a-zA-Z0-9._-]*)$/i);
-  const slashCmd = part.match(/^\/([a-z-]*)$/i);
+  const slashSkill = part.match(/(?:^|\s)\/skill\s+([a-zA-Z0-9._-]*)$/i);
+  const slashCmd = part.match(/^(?:(?:@[\p{L}\p{N}][\p{L}\p{N}._:-]{0,63}\s+)*)\/([a-z-]*)$/iu);
   let items = [];
   if (mention && !part.split('\n').at(-1).startsWith('>') && (part.match(/`/g) || []).length % 2 === 0) {
     const q = mention.slice(1).toLowerCase();

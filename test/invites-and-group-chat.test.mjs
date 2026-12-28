@@ -938,6 +938,23 @@ test('2-6. Scoped invites, WS isolation, cross-node parallel @nodeId, orchestrat
     const agyReply = agyFallbackData.replies.find((r) => r.model === 'agy:gemini-2.5-pro');
     assert.equal(codexReply?.nodeId, 'win-a');
     assert.equal(agyReply?.nodeId, 'mac', 'agy model on non-agy node must auto-route to online AGY node (mac)');
+
+    // Mentions BEFORE /relay command (e.g. "@gpt-5.3-codex @agy:gemini-2.5-pro /relay 2 ...") must trigger relay cleanly
+    const mentionFirstRelay = await fetch(`${base}/api/channels/${agyFallbackCh.id}/send`, {
+      method: 'POST',
+      headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: '@gpt-5.3-codex @agy:gemini-2.5-pro /relay 2 mention-before-relay debate',
+        wait: true,
+      }),
+    });
+    assert.equal(mentionFirstRelay.status, 200);
+    const mentionFirstRelayData = await mentionFirstRelay.json();
+    assert.equal(mentionFirstRelayData.status, 'completed');
+    assert.equal(mentionFirstRelayData.replies.length, 2, 'mention-before-/relay must execute 2 relay turns');
+    assert.match(mentionFirstRelayData.content, /### Turn 1[\s\S]*### Turn 2/);
+    assert.equal(mentionFirstRelayData.replies[0].nodeId, 'win-a');
+    assert.equal(mentionFirstRelayData.replies[1].nodeId, 'mac');
   } finally {
     winAAgy.status = prevWinAAgyStatus;
   }

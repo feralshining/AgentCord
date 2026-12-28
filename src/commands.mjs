@@ -55,11 +55,16 @@ export const MODE_BADGES = {
 };
 
 /**
- * Parse a leading execution-mode or skill invocation from a chat message.
+ * Parse a leading execution-mode or skill invocation from a chat message,
+ * even when preceded by one or more @mentions (e.g. "@mac @win /relay 6 topic").
  * Returns null for ordinary messages or paths like "/Users/foo/bar".
  */
+const LEADING_MENTIONS_RE = /^(?:@[\p{L}\p{N}][\p{L}\p{N}._:-]{0,63}\s+)+/u;
+
 export function parseLeadingInvocation(rawText) {
-  const text = String(rawText || '').trim();
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return null;
+  const text = trimmed.replace(LEADING_MENTIONS_RE, '').trim();
   if (!text) return null;
 
   // /skill <name> [rest]
@@ -654,12 +659,15 @@ export function parseGoalCriticVerdict(text) {
 
 export function parseRelayArgs(rest, defaultRounds = 4) {
   const raw = String(rest || '').trim();
-  const numMatch = /^(\d{1,2})\s+([\s\S]+)$/.exec(raw);
+  const strippedLeading = raw.replace(LEADING_MENTIONS_RE, '').trim() || raw;
+  const numMatch = /^(\d{1,2})\s+([\s\S]+)$/.exec(strippedLeading);
   if (numMatch) {
     const rounds = Math.min(Math.max(Number(numMatch[1]), 2), 10);
-    return { maxRounds: rounds, topic: numMatch[2].trim() };
+    const topicRaw = numMatch[2].trim();
+    const topicClean = topicRaw.replace(LEADING_MENTIONS_RE, '').trim() || topicRaw;
+    return { maxRounds: rounds, topic: topicClean };
   }
-  return { maxRounds: Math.min(Math.max(defaultRounds, 2), 10), topic: raw };
+  return { maxRounds: Math.min(Math.max(defaultRounds, 2), 10), topic: strippedLeading };
 }
 
 function parseFrontmatter(mdText) {
