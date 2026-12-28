@@ -323,10 +323,56 @@
                   <span>💬 단톡 공유</span>
                   <strong class="group-sync-state">ON</strong>
                 </button>
-                <select id="steer-target-select" class="steer-target-select hidden" title="개입 대상 모델 선택"></select>
+                <select id="steer-target-select" class="steer-target-select hidden" title="개입 대상 PC · 모델 선택"></select>
                 <div id="composer-model-chips" class="composer-model-chips"></div>
+                <div id="composer-mention-bar" class="composer-mention-bar hidden" aria-label="빠른 PC 멘션"></div>
               </div>
-              <span id="composer-hint" class="composer-hint">Enter 전송 · / 명령 · $ 스킬 · @ 멘션</span>
+              <div class="composer-right-controls">
+                <button type="button" id="btn-templates-pop" class="mode-chip templates-trigger-chip" aria-expanded="false" title="자주 쓰는 프롬프트 템플릿 관리 및 원클릭 삽입">⚡ 템플릿</button>
+                <span id="composer-hint" class="composer-hint">Enter 전송 · / 명령 · $ 스킬 · @ 멘션</span>
+              </div>
+            </div>
+            <div id="templates-popover" class="templates-popover hidden" role="dialog" aria-label="프롬프트 템플릿">
+              <div class="tpl-pop-head">
+                <div>
+                  <div class="popover-title">⚡ 빠른 프롬프트 템플릿</div>
+                  <div class="popover-sub">변수 지원: <code>{{orch}}</code> · <code>{{channel}}</code></div>
+                </div>
+                <div class="tpl-head-actions">
+                  <button type="button" id="btn-tpl-save-current" class="btn btn-secondary btn-sm" title="현재 입력창 텍스트로 새 템플릿 작성">+ 입력창 저장</button>
+                  <button type="button" id="btn-tpl-close" class="icon-btn" aria-label="템플릿 창 닫기">&times;</button>
+                </div>
+              </div>
+              <div class="tpl-scope-tabs" role="tablist" aria-label="템플릿 범위">
+                <button type="button" class="seg-btn active" data-tpl-scope="channel" role="tab" aria-selected="true">이 채널</button>
+                <button type="button" class="seg-btn" data-tpl-scope="global" role="tab" aria-selected="false">전체 공용</button>
+                <button type="button" id="btn-tpl-new" class="link-btn tpl-new-link">+ 새 템플릿</button>
+              </div>
+              <div id="tpl-editor" class="tpl-editor hidden">
+                <input type="hidden" id="tpl-edit-id" value="" />
+                <div class="field-row">
+                  <label class="field">
+                    <span>제목</span>
+                    <input id="tpl-edit-title" type="text" placeholder="예: 작업 시작 지시" maxlength="60" autocomplete="off" />
+                  </label>
+                  <label class="field">
+                    <span>저장 범위</span>
+                    <select id="tpl-edit-scope">
+                      <option value="channel">이 채널 전용</option>
+                      <option value="global">전체 공용</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="field">
+                  <span>프롬프트 내용</span>
+                  <textarea id="tpl-edit-body" rows="3" placeholder="예: {{orch}} 현재 상태 확인 후 다음 작업을 각 PC에 배정해줘."></textarea>
+                </label>
+                <div class="tpl-editor-actions">
+                  <button type="button" id="btn-tpl-cancel" class="btn btn-ghost btn-sm">취소</button>
+                  <button type="button" id="btn-tpl-save" class="btn btn-primary btn-sm">저장</button>
+                </div>
+              </div>
+              <div id="tpl-list" class="tpl-list"></div>
             </div>
             <div id="files" class="attach-tray hidden" aria-label="첨부 파일 목록"></div>
             <div class="composer-input-row">
@@ -489,9 +535,31 @@
                     <span>설계자 내부 모델</span>
                     <select id="ins-orch-model"></select>
                   </label>
-                  <label class="field">
-                    <span>표시 이름 (선택)</span>
-                    <input id="ins-orch-label" type="text" placeholder="예: 설계자, Architect" maxlength="48" />
+                  <div class="field-row">
+                    <label class="field">
+                      <span>추론 강도 (Effort)</span>
+                      <select id="ins-orch-effort">
+                        <option value="">채널 기본</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="xhigh">xhigh</option>
+                        <option value="max">max</option>
+                        <option value="ultra">ultra</option>
+                        <option value="persistent">persistent</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>표시 이름 (선택)</span>
+                      <input id="ins-orch-label" type="text" placeholder="예: 설계자, Architect" maxlength="48" />
+                    </label>
+                  </div>
+                  <label class="ins-orch-toggle-row">
+                    <input type="checkbox" id="ins-orch-auto-dispatch" />
+                    <span>
+                      <strong>워커 자동 배정 (Auto-Dispatch)</strong>
+                      <small>설계자 응답의 @노드 멘션을 1회 자동 실행 (루프 방지)</small>
+                    </span>
                   </label>
                   <label class="field">
                     <span>역할 지침 (선택)</span>
@@ -571,17 +639,32 @@
           <span>초대할 PC 선택</span>
           <select id="invite-node-select" required></select>
         </label>
-        <label class="field">
-          <span>사용할 모델</span>
-          <select id="invite-node-model"></select>
-        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>사용할 모델</span>
+            <select id="invite-node-model"></select>
+          </label>
+          <label class="field">
+            <span>추론 강도 (Effort)</span>
+            <select id="invite-node-effort">
+              <option value="">채널 기본</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+              <option value="ultra">ultra</option>
+              <option value="persistent">persistent</option>
+            </select>
+          </label>
+        </div>
         <label class="field">
           <span>작업 경로 (cwd)</span>
           <input id="invite-node-cwd" type="text" placeholder="해당 PC의 기본 작업 경로" />
         </label>
         <div class="modal-foot">
           <button type="button" class="btn btn-secondary" data-close-modal>취소</button>
-          <button type="submit" class="btn btn-primary">이 방에 초대</button>
+          <button type="submit" id="btn-invite-node-submit" class="btn btn-primary">이 방에 초대</button>
         </div>
       </form>
     </dialog>

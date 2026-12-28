@@ -148,7 +148,7 @@ export function normalizeOrchestrator(value) {
   };
   if (value.effort !== undefined && value.effort !== null) {
     const effort = String(value.effort).trim().toLowerCase();
-    if (['low', 'medium', 'high', 'xhigh'].includes(effort)) out.effort = effort;
+    if (['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].includes(effort)) out.effort = effort;
   }
   if (value.label !== undefined && value.label !== null) {
     const label = String(value.label).trim().slice(0, 64);
@@ -182,7 +182,7 @@ export function normalizeParticipants(raw) {
     }
     if (item.effort !== undefined && item.effort !== null) {
       const effort = String(item.effort).trim().toLowerCase();
-      if (['low', 'medium', 'high', 'xhigh'].includes(effort)) entry.effort = effort;
+      if (['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].includes(effort)) entry.effort = effort;
     }
     if (item.cwd !== undefined && item.cwd !== null && String(item.cwd).trim()) {
       entry.cwd = String(item.cwd).trim();

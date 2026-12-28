@@ -35,6 +35,9 @@ const state = {
   skillsByKey: new Map(), // `${nodeId}:${cwd}` -> [{ name, description, scope }]
   modelPopoverOpen: false,
   readingPopoverOpen: false,
+  templatesPopoverOpen: false,
+  templatesScope: 'channel', // channel | global
+  inviteEditNodeId: null, // non-null when editing existing participant in modal-invite-node
   zenMode: localStorage.zenMode === 'true',
   readerMsgId: null,
   readerFontPx: null,
@@ -1472,14 +1475,43 @@ function personInitial(name) {
   return s.slice(0, 1).toUpperCase();
 }
 
-function insertQuickMention(handle) {
+function getOrchestratorMentionHandle(ch) {
+  const raw = String(ch?.orchestrator?.label || '').trim();
+  if (raw && /^[\p{L}\p{N}_:.-]+$/u.test(raw)) return raw;
+  return 'orchestrator';
+}
+
+function parseSteerTarget(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { nodeId: null, model: null };
+  const idx = s.indexOf('::');
+  if (idx > 0) {
+    return { nodeId: s.slice(0, idx) || null, model: s.slice(idx + 2) || null };
+  }
+  return { nodeId: null, model: s };
+}
+
+function composerHasMention(text, handle) {
+  const token = `@${String(handle || '').trim()}`;
+  if (!token || token === '@') return false;
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`, 'i').test(String(text || ''));
+}
+
+function insertQuickMention(handle, { toggle = false } = {}) {
   const input = $('composer-input');
   if (!input || input.disabled) return;
   const token = `@${String(handle || '').trim()}`;
   if (!token || token === '@') return;
   const cur = input.value || '';
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`, 'i').test(cur)) {
+  const re = new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`, 'gi');
+  if (re.test(cur)) {
+    if (toggle) {
+      const next = cur.replace(re, ' ').replace(/\s{2,}/g, ' ').replace(/^\s+/, '');
+      input.value = next;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
     input.focus();
     return;
   }
@@ -1490,8 +1522,217 @@ function insertQuickMention(handle) {
   input.setSelectionRange(next.length, next.length);
 }
 
+function syncMentionQuickBarActiveState() {
+  const bar = $('composer-mention-bar');
+  if (!bar || bar.classList.contains('hidden')) return;
+  const cur = $('composer-input')?.value || '';
+  bar.querySelectorAll('[data-quick-mention]').forEach((btn) => {
+    btn.classList.toggle('is-targeted', composerHasMention(cur, btn.dataset.quickMention));
+  });
+}
+
 function renderMentionQuickBar() {
-  // Intentionally kept separate from composer; node mentions live in the right sidebar node panel.
+  const bar = $('composer-mention-bar');
+  const modelChips = $('composer-model-chips');
+  const ch = getActiveChannel();
+  if (!bar) return;
+  const isMentionRoom = ch?.triggerMode === 'mention';
+  bar.classList.toggle('hidden', !isMentionRoom);
+  if (modelChips) modelChips.classList.toggle('hidden', isMentionRoom);
+  if (!isMentionRoom) {
+    if (bar.dataset.lastHtml) {
+      bar.innerHTML = '';
+      delete bar.dataset.lastHtml;
+    }
+    return;
+  }
+
+  const activeTurns = Array.isArray(ch.activeTurns) ? ch.activeTurns : [];
+  const busyNodes = new Set(activeTurns.map((t) => t.nodeId));
+  const chips = [];
+
+  if (ch.orchestrator?.model) {
+    const oHandle = getOrchestratorMentionHandle(ch);
+    const oInfo = nodeIdentityInfo(ch.orchestrator.nodeId);
+    const oBusy = activeTurns.some(
+      (t) => t.nodeId === ch.orchestrator.nodeId && t.model === ch.orchestrator.model
+    );
+    const oOffline = oInfo.node?.status && oInfo.node.status !== 'online';
+    const oEff = ch.orchestrator.effort ? `<span class="mention-chip-effort">${esc(ch.orchestrator.effort)}</span>` : '';
+    chips.push(
+      `<button type="button" class="mention-quick-chip is-orch${oBusy ? ' is-busy' : ''}${oOffline ? ' is-offline' : ''}" data-quick-mention="${esc(oHandle)}" title="설계자(${esc(oInfo.hostname)} · ${esc(ch.orchestrator.model)}) 멘션 토글">
+        <span class="mention-chip-dot" aria-hidden="true"></span>
+        <span>🧭 @${esc(oHandle)}</span>
+        ${oEff}
+      </button>`
+    );
+  }
+
+  const participants = Array.isArray(ch.participants) ? ch.participants : [];
+  for (const p of participants) {
+    const info = nodeIdentityInfo(p.nodeId);
+    const isBusy = busyNodes.has(p.nodeId);
+    const isOffline = info.node?.status && info.node.status !== 'online';
+    const effTag = p.effort ? `<span class="mention-chip-effort">${esc(p.effort)}</span>` : '';
+    chips.push(
+      `<button type="button" class="mention-quick-chip${isBusy ? ' is-busy' : ''}${isOffline ? ' is-offline' : ''}" style="--chip-accent:${info.color}" data-quick-mention="${esc(info.hostname)}" title="${esc(info.hostname)} (@${esc(p.nodeId)} · ${esc(p.model || '기본')}) 멘션 토글">
+        <span class="mention-chip-dot" aria-hidden="true"></span>
+        <span>@${esc(info.hostname)}</span>
+        ${effTag}
+      </button>`
+    );
+  }
+
+  if (participants.length > 0 || state.nodes.some((n) => n.enabled !== false)) {
+    chips.push(
+      `<button type="button" class="mention-quick-chip is-all" data-quick-mention="all" title="참여 중인 모든 PC에 동시 지시 (@all)">
+        <span>⚡ @all</span>
+      </button>`
+    );
+  }
+
+  const html = chips.join('');
+  if (bar.dataset.lastHtml !== html) {
+    bar.dataset.lastHtml = html;
+    bar.innerHTML = html;
+    bar.querySelectorAll('[data-quick-mention]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        insertQuickMention(btn.dataset.quickMention, { toggle: true });
+      });
+    });
+  }
+  syncMentionQuickBarActiveState();
+}
+
+const PROMPT_TEMPLATES_KEY = 'agentcord:prompt-templates:v1';
+
+function loadPromptTemplates() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(PROMPT_TEMPLATES_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed.filter((t) => t && t.id && t.title && t.body) : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePromptTemplates(list) {
+  try {
+    localStorage.setItem(PROMPT_TEMPLATES_KEY, JSON.stringify(list));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function expandPromptTemplate(body, ch) {
+  const orchHandle = ch?.orchestrator?.model ? `@${getOrchestratorMentionHandle(ch)}` : '@orchestrator';
+  const channelName = ch?.name ? `#${ch.name}` : '#general';
+  return String(body || '')
+    .replace(/\{\{\s*orch\s*\}\}/gi, orchHandle)
+    .replace(/\{\{\s*channel\s*\}\}/gi, channelName);
+}
+
+function openTemplateEditor({ id = '', title = '', body = '', scope = null } = {}) {
+  const editor = $('tpl-editor');
+  if (!editor) return;
+  editor.classList.remove('hidden');
+  if ($('tpl-edit-id')) $('tpl-edit-id').value = id || '';
+  if ($('tpl-edit-title')) $('tpl-edit-title').value = title || '';
+  if ($('tpl-edit-body')) $('tpl-edit-body').value = body || '';
+  if ($('tpl-edit-scope')) $('tpl-edit-scope').value = scope || state.templatesScope || 'channel';
+  $('tpl-edit-title')?.focus();
+}
+
+function closeTemplateEditor() {
+  $('tpl-editor')?.classList.add('hidden');
+  if ($('tpl-edit-id')) $('tpl-edit-id').value = '';
+}
+
+function renderTemplatesPopover() {
+  const pop = $('templates-popover');
+  const btn = $('btn-templates-pop');
+  if (!pop || !btn) return;
+  pop.classList.toggle('hidden', !state.templatesPopoverOpen);
+  btn.classList.toggle('open', state.templatesPopoverOpen);
+  btn.setAttribute('aria-expanded', String(state.templatesPopoverOpen));
+  if (!state.templatesPopoverOpen) return;
+
+  const ch = getActiveChannel();
+  const scope = state.templatesScope === 'global' ? 'global' : 'channel';
+  pop.querySelectorAll('[data-tpl-scope]').forEach((tab) => {
+    const active = tab.dataset.tplScope === scope;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-selected', String(active));
+  });
+
+  const all = loadPromptTemplates();
+  const filtered = all.filter((t) =>
+    scope === 'global' ? t.scope === 'global' : t.scope === 'channel' && t.channelId === ch?.id
+  );
+  const listEl = $('tpl-list');
+  if (!listEl) return;
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `
+      <div class="tpl-empty">
+        ${scope === 'channel' ? '이 채널에 저장된 템플릿이 없습니다.' : '공용 템플릿이 없습니다.'}<br/>
+        자주 쓰는 지시문을 <strong>+ 입력창 저장</strong> 또는 <strong>+ 새 템플릿</strong>으로 등록해 두세요.
+      </div>
+    `;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map(
+      (t) => `
+      <div class="tpl-item" data-tpl-insert="${esc(t.id)}" title="클릭하여 입력창에 삽입">
+        <div class="tpl-item-main">
+          <div class="tpl-item-title">${esc(t.title)}</div>
+          <div class="tpl-item-preview">${esc(t.body)}</div>
+        </div>
+        <div class="tpl-item-actions">
+          <button type="button" class="member-mini-btn" data-tpl-edit="${esc(t.id)}" title="수정">✎</button>
+          <button type="button" class="member-mini-btn stop" data-tpl-del="${esc(t.id)}" title="삭제">&times;</button>
+        </div>
+      </div>
+    `
+    )
+    .join('');
+
+  listEl.querySelectorAll('[data-tpl-insert]').forEach((row) => {
+    row.addEventListener('click', () => {
+      const item = all.find((x) => x.id === row.dataset.tplInsert);
+      if (!item) return;
+      const expanded = expandPromptTemplate(item.body, getActiveChannel());
+      const ta = $('composer-input');
+      if (ta && !ta.disabled) {
+        ta.value = ta.value.trim() ? `${ta.value.replace(/\s+$/, '')}\n${expanded}` : expanded;
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
+      state.templatesPopoverOpen = false;
+      renderTemplatesPopover();
+    });
+  });
+
+  listEl.querySelectorAll('[data-tpl-edit]').forEach((editBtn) => {
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const item = all.find((x) => x.id === editBtn.dataset.tplEdit);
+      if (!item) return;
+      openTemplateEditor({ id: item.id, title: item.title, body: item.body, scope: item.scope });
+    });
+  });
+
+  listEl.querySelectorAll('[data-tpl-del]').forEach((delBtn) => {
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const next = all.filter((x) => x.id !== delBtn.dataset.tplDel);
+      savePromptTemplates(next);
+      renderTemplatesPopover();
+      toast('템플릿을 삭제했습니다.');
+    });
+  });
 }
 
 function parseNodeMetaText(rawText) {
@@ -2103,8 +2344,10 @@ function renderHeaderAndInspector() {
     orchPill.classList.toggle('hidden', !hasOrch);
     if (hasOrch) {
       const orchShort = ch.orchestrator.label || modelShortLabel(ch.orchestrator.model);
-      orchPill.textContent = `🧭 설계자: ${orchShort}`;
-      orchPill.title = `설계자(Orchestrator): ${ch.orchestrator.nodeId} / ${ch.orchestrator.model}`;
+      const effPart = ch.orchestrator.effort ? ` · ${ch.orchestrator.effort}` : '';
+      const autoPart = ch.orchestrator.autoDispatch ? ' · 자동배정' : '';
+      orchPill.textContent = `🧭 ${orchShort}${effPart}${autoPart}`;
+      orchPill.title = `설계자(Orchestrator): ${ch.orchestrator.nodeId} / ${ch.orchestrator.model}${effPart}${autoPart}`;
     }
   }
   $('btn-hdr-auto-goal')?.classList.toggle('hidden', !ch.autoGoal);
@@ -2158,6 +2401,8 @@ function renderHeaderAndInspector() {
     const orchNode = ch.orchestrator?.nodeId || '';
     $('ins-orch-node').value = orchNode;
     populateOrchestratorModels(orchNode, ch.orchestrator?.model || null);
+    if ($('ins-orch-effort')) $('ins-orch-effort').value = ch.orchestrator?.effort || '';
+    if ($('ins-orch-auto-dispatch')) $('ins-orch-auto-dispatch').checked = Boolean(ch.orchestrator?.autoDispatch);
     if ($('ins-orch-label')) $('ins-orch-label').value = ch.orchestrator?.label || '';
     if ($('ins-orch-instructions')) $('ins-orch-instructions').value = ch.orchestrator?.instructions || '';
     $('btn-ins-orch-clear')?.classList.toggle('hidden', !ch.orchestrator);
@@ -2309,9 +2554,10 @@ function renderQueueTray(ch) {
   tray.querySelectorAll('[data-q-steer]').forEach((btn) => {
     btn.onclick = async () => {
       try {
+        const parsedSteer = parseSteerTarget(state.steerTargetModel);
         await api(`/api/channels/${encodeURIComponent(ch.id)}/queue/${encodeURIComponent(btn.dataset.qSteer)}/steer`, {
           method: 'POST',
-          body: { model: state.steerTargetModel || null },
+          body: { model: parsedSteer.model, nodeId: parsedSteer.nodeId },
         });
         toast('대기 항목을 실시간 개입(Steer)으로 즉시 전달했습니다.');
       } catch (err) {
@@ -2378,10 +2624,11 @@ function renderComposerState(ch) {
       steerSel.classList.remove('hidden');
       const opts = [
         `<option value="">전체 실행 중 (${activeTurns.length})</option>`,
-        ...activeTurns.map(
-          (t) =>
-            `<option value="${esc(t.model)}" ${state.steerTargetModel === t.model ? 'selected' : ''}>@${esc(t.model)}</option>`
-        ),
+        ...activeTurns.map((t) => {
+          const val = `${t.nodeId}::${t.model}`;
+          const info = nodeIdentityInfo(t.nodeId);
+          return `<option value="${esc(val)}" ${state.steerTargetModel === val ? 'selected' : ''}>@${esc(info.hostname)} · ${esc(modelShortLabel(t.model))}</option>`;
+        }),
       ];
       steerSel.innerHTML = opts.join('');
     } else {
@@ -2411,8 +2658,8 @@ function renderComposerState(ch) {
         input.placeholder = '보기 전용 권한 — 메시지를 보낼 수 없습니다.';
         sendBtn.textContent = '읽기 전용';
       } else if (ch?.triggerMode === 'mention') {
-        const orchHint = ch?.orchestrator ? ' · @orchestrator' : '';
-        input.placeholder = `#${ch.name} 단톡방 — 일반 대화는 AI 미호출 · @nodeId${orchHint} 멘션 시 AI 응답...`;
+        const orchHint = ch?.orchestrator ? ` · @${getOrchestratorMentionHandle(ch)}` : '';
+        input.placeholder = `#${ch.name} 단톡방 - 일반 대화는 AI 미호출 · @PC${orchHint} 멘션 시 AI 응답...`;
         sendBtn.textContent = '전송';
       } else if (ch?.autoGoal) {
         input.placeholder = `#${ch.name} 의 ${modelDisplayLabel(models[0], ch.nodeId)}에게 목표 지시 (🎯 오토 GOAL 켜짐 · 완료·독립 검증까지 자동 실행)...`;
@@ -2509,6 +2756,7 @@ function renderComposerState(ch) {
       renderModelPopover();
     });
   }
+  renderMentionQuickBar();
 }
 
 function formatFileChangeKind(kind) {
@@ -4162,9 +4410,21 @@ function renderTyping() {
     inner.classList.add('hidden');
     return;
   }
-  const n = getNode(ch.nodeId);
-  const phase = t?.phase || ch.activeTurn?.phase || '응답 중...';
-  $('typing-text').textContent = `Codex · ${n?.short || ch.nodeId.toUpperCase()} — ${phase}`;
+  const activeTurns = Array.isArray(ch.activeTurns) ? ch.activeTurns : [];
+  if (activeTurns.length > 0) {
+    const parts = activeTurns.map((turn) => {
+      const info = nodeIdentityInfo(turn.nodeId);
+      const isOrch =
+        ch.orchestrator && ch.orchestrator.nodeId === turn.nodeId && ch.orchestrator.model === turn.model;
+      const who = isOrch ? `🧭 ${ch.orchestrator.label || '설계자'}` : info.hostname;
+      return `${who} (${modelShortLabel(turn.model)}) · ${turn.phase || '응답 중...'}`;
+    });
+    $('typing-text').textContent = parts.join('  |  ');
+  } else {
+    const n = getNode(ch.nodeId);
+    const phase = t?.phase || ch.activeTurn?.phase || '응답 중...';
+    $('typing-text').textContent = `${n?.short || ch.nodeId.toUpperCase()} · ${phase}`;
+  }
   inner.classList.remove('hidden');
 }
 
@@ -4214,6 +4474,10 @@ function renderMemberSidebar() {
   const ch = getActiveChannel();
   const participants = Array.isArray(ch?.participants) ? ch.participants : [];
   const participantSet = new Set(participants.map((p) => p.nodeId));
+  const activeTurns = Array.isArray(ch?.activeTurns) ? ch.activeTurns : [];
+  const threadKeys = Object.keys(ch?.modelThreads || {});
+  const nodeHasThread = (nodeId) =>
+    threadKeys.some((k) => k.startsWith(`${nodeId}::`) || (!k.includes('::') && ch?.nodeId === nodeId));
   const partTitleEl = $('participants-title');
   const partListEl = $('member-participants');
   if (partTitleEl) partTitleEl.textContent = `👥 이 방 참여 PC (${participants.length})`;
@@ -4228,8 +4492,16 @@ function renderMemberSidebar() {
           const modelSub = p.model ? modelShortLabel(p.model) : '';
           const cwdSub = p.cwd ? p.cwd : info.node?.defaultCwd || '';
           const isAdmin = state.me?.isAdmin !== false;
+          const runningTurn = activeTurns.find((t) => t.nodeId === p.nodeId);
+          const hasThread = nodeHasThread(p.nodeId);
+          const effCls = ['high', 'xhigh', 'max', 'ultra', 'persistent'].includes(p.effort) ? ' is-high' : '';
+          const effBadge = p.effort ? `<span class="member-effort-pill${effCls}">${esc(p.effort)}</span>` : '';
+          const busyBadge = runningTurn ? `<span class="member-busy-pill">실행 중</span>` : '';
+          const subLine = runningTurn
+            ? `${modelSub} · ${runningTurn.phase || '응답 중...'}`
+            : `${modelSub}${cwdSub ? ` · ${cwdSub}` : ''}`;
           return `
-            <div class="member-row member-node-row member-participant-row" style="--node-accent:${info.color}" title="${esc(`${info.hostname} (@${p.nodeId}) · 모델: ${p.model || '기본'} · 경로: ${cwdSub}`)}">
+            <div class="member-row member-node-row member-participant-row${runningTurn ? ' is-node-running' : ''}" style="--node-accent:${info.color}" title="${esc(`${info.hostname} (@${p.nodeId}) · 모델: ${p.model || '기본'}${p.effort ? ` · Effort: ${p.effort}` : ''} · 경로: ${cwdSub}`)}">
               <div class="member-avatar-wrap">
                 <div class="avatar avatar-sm member-node-avatar" style="border-color:${info.color}">${osIcon(info.node || p.nodeId)}</div>
                 <span class="member-dot status-${esc(st)}"></span>
@@ -4237,14 +4509,23 @@ function renderMemberSidebar() {
               <div class="member-info">
                 <div class="member-name">
                   <span class="member-node-title">${esc(info.hostname)}</span>
+                  ${effBadge}
+                  ${busyBadge}
                 </div>
-                <div class="member-sub">${esc(modelSub)}${cwdSub ? ` · ${esc(cwdSub)}` : ''}</div>
+                <div class="member-sub">${esc(subLine)}</div>
               </div>
               <div class="member-node-actions">
+                ${
+                  runningTurn
+                    ? `<button type="button" class="member-mini-btn stop" data-stop-node="${esc(p.nodeId)}" title="${esc(info.hostname)} 실행만 중단">■</button>`
+                    : ''
+                }
                 <button type="button" class="member-mention-btn" data-member-mention="${esc(info.hostname)}" title="@${esc(info.hostname)} 태그하여 별개 지시">@</button>
                 ${
                   isAdmin
-                    ? `<button type="button" class="member-kick-btn" data-kick-participant="${esc(p.nodeId)}" title="이 방에서 내보내기">&times;</button>`
+                    ? `<button type="button" class="member-mini-btn${hasThread ? ' has-thread' : ''}" data-reset-node-thread="${esc(p.nodeId)}" title="${esc(info.hostname)} 스레드만 초기화 (다른 PC·설계자 유지)">↻</button>
+                       <button type="button" class="member-mini-btn" data-edit-participant="${esc(p.nodeId)}" title="모델 · Effort · 작업 경로 편집">✎</button>
+                       <button type="button" class="member-kick-btn" data-kick-participant="${esc(p.nodeId)}" title="이 방에서 내보내기">&times;</button>`
                     : ''
                 }
               </div>
@@ -4257,6 +4538,50 @@ function renderMemberSidebar() {
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           insertQuickMention(btn.dataset.memberMention);
+        });
+      });
+      partListEl.querySelectorAll('[data-stop-node]').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          if (!ch) return;
+          const targetId = btn.dataset.stopNode;
+          try {
+            await api(`/api/channels/${encodeURIComponent(ch.id)}/interrupt`, {
+              method: 'POST',
+              body: { nodeId: targetId, authorKind: 'owner', authorName: 'Owner' },
+            });
+            toast(`${nodeIdentityInfo(targetId).hostname} 실행을 중단했습니다.`);
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+      partListEl.querySelectorAll('[data-reset-node-thread]').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          if (!ch) return;
+          const targetId = btn.dataset.resetNodeThread;
+          try {
+            const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/reset-thread`, {
+              method: 'POST',
+              body: { nodeId: targetId },
+            });
+            if (res?.channel) {
+              upsertChannelLocal(res.channel);
+              renderMemberSidebar();
+            }
+            toast(`${nodeIdentityInfo(targetId).hostname} 스레드만 초기화했습니다.`);
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+      partListEl.querySelectorAll('[data-edit-participant]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (typeof window.__acOpenEditParticipant === 'function') {
+            window.__acOpenEditParticipant(btn.dataset.editParticipant);
+          }
         });
       });
       partListEl.querySelectorAll('[data-kick-participant]').forEach((btn) => {
@@ -4288,17 +4613,44 @@ function renderMemberSidebar() {
     if (hasOrch) {
       const oInfo = nodeIdentityInfo(ch.orchestrator.nodeId);
       const oName = ch.orchestrator.label || '설계자';
+      const oHandle = getOrchestratorMentionHandle(ch);
+      const oRunning = activeTurns.find(
+        (t) => t.nodeId === ch.orchestrator.nodeId && t.model === ch.orchestrator.model
+      );
+      const isAdmin = state.me?.isAdmin !== false;
+      const oEff = ch.orchestrator.effort
+        ? `<span class="member-effort-pill is-high">${esc(ch.orchestrator.effort)}</span>`
+        : '';
+      const oAuto = ch.orchestrator.autoDispatch
+        ? `<span class="member-effort-pill">자동배정</span>`
+        : '';
+      const oBusy = oRunning ? `<span class="member-busy-pill">실행 중</span>` : '';
+      const oSub = oRunning
+        ? `${oInfo.short} · ${oRunning.phase || '응답 중...'}`
+        : `${oInfo.short} · ${modelShortLabel(ch.orchestrator.model)} · @${oHandle}`;
       orchListEl.innerHTML = `
-        <div class="member-row member-orch-row" data-member-mention="orchestrator" title="클릭하여 @orchestrator 멘션 삽입">
+        <div class="member-row member-orch-row${oRunning ? ' is-node-running' : ''}" data-member-mention="${esc(oHandle)}" title="클릭하여 @${esc(oHandle)} 멘션 삽입">
           <div class="member-avatar-wrap">
             ${modelAvatar(ch.orchestrator.model, 'avatar-sm')}
             <span class="member-dot status-${esc(oInfo.node?.status || 'online')}"></span>
           </div>
           <div class="member-info">
-            <div class="member-name">${esc(oName)} <span class="role-tag tag-orch">🧭 설계자</span></div>
-            <div class="member-sub">${esc(oInfo.short)} · ${esc(modelShortLabel(ch.orchestrator.model))} · @orchestrator</div>
+            <div class="member-name">${esc(oName)} <span class="role-tag tag-orch">🧭 설계자</span> ${oEff}${oAuto}${oBusy}</div>
+            <div class="member-sub">${esc(oSub)}</div>
           </div>
-          <button type="button" class="member-mention-btn" data-member-mention="orchestrator" title="@orchestrator 입력">@</button>
+          <div class="member-node-actions">
+            ${
+              oRunning
+                ? `<button type="button" class="member-mini-btn stop" data-stop-orch="1" title="설계자 실행 중단">■</button>`
+                : ''
+            }
+            <button type="button" class="member-mention-btn" data-member-mention="${esc(oHandle)}" title="@${esc(oHandle)} 입력">@</button>
+            ${
+              isAdmin
+                ? `<button type="button" class="member-mini-btn" data-reset-orch-thread="1" title="설계자 스레드만 초기화 (워커 PC 유지)">↻</button>`
+                : ''
+            }
+          </div>
         </div>
       `;
       orchListEl.querySelectorAll('[data-member-mention]').forEach((el) => {
@@ -4306,6 +4658,39 @@ function renderMemberSidebar() {
           e.stopPropagation();
           insertQuickMention(el.dataset.memberMention);
         });
+      });
+      orchListEl.querySelector('[data-stop-orch]')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          await api(`/api/channels/${encodeURIComponent(ch.id)}/interrupt`, {
+            method: 'POST',
+            body: {
+              nodeId: ch.orchestrator.nodeId,
+              model: ch.orchestrator.model,
+              authorKind: 'owner',
+              authorName: 'Owner',
+            },
+          });
+          toast(`${oName} 실행을 중단했습니다.`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+      orchListEl.querySelector('[data-reset-orch-thread]')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/reset-thread`, {
+            method: 'POST',
+            body: { nodeId: ch.orchestrator.nodeId, model: ch.orchestrator.model },
+          });
+          if (res?.channel) {
+            upsertChannelLocal(res.channel);
+            renderMemberSidebar();
+          }
+          toast(`${oName} 스레드만 초기화했습니다.`);
+        } catch (err) {
+          toast(err.message, true);
+        }
       });
     } else {
       orchListEl.innerHTML = '';
@@ -4566,6 +4951,8 @@ async function selectChannel(channelId) {
   renderModelPopover();
   state.readingPopoverOpen = false;
   renderReadingPopover();
+  state.templatesPopoverOpen = false;
+  renderTemplatesPopover();
   if (state.readerMsgId) closeModals();
   state.stickToBottom = true;
 
@@ -4900,6 +5287,7 @@ function handleWsEvent({ type, data }) {
     renderChannelSidebar();
     if (data.id === state.activeChannelId) {
       renderHeaderAndInspector();
+      renderMemberSidebar();
       renderLoopBanner();
       renderPendingHandoffBanner();
       renderModels();
@@ -5069,6 +5457,8 @@ function openModal(id) {
   renderModelPopover();
   state.readingPopoverOpen = false;
   renderReadingPopover();
+  state.templatesPopoverOpen = false;
+  renderTemplatesPopover();
   hidePanel();
   $('modal-backdrop').classList.remove('hidden');
   const el = $(id);
@@ -5079,6 +5469,8 @@ function openModal(id) {
 function closeModals() {
   closeLightbox();
   state.readerMsgId = null;
+  state.inviteEditNodeId = null;
+  if ($('invite-node-select')) $('invite-node-select').disabled = false;
   $('modal-backdrop').classList.add('hidden');
   document.querySelectorAll('.modal-card').forEach((m) => {
     m.removeAttribute('open');
@@ -6449,6 +6841,10 @@ function bindEvents() {
         state.readingPopoverOpen = false;
         renderReadingPopover();
       }
+      if (state.templatesPopoverOpen) {
+        state.templatesPopoverOpen = false;
+        renderTemplatesPopover();
+      }
     }
   });
 
@@ -6589,6 +6985,79 @@ function bindEvents() {
       state.readingPopoverOpen = false;
       renderReadingPopover();
     }
+    if (state.templatesPopoverOpen) {
+      state.templatesPopoverOpen = false;
+      renderTemplatesPopover();
+    }
+  });
+
+  // Prompt Templates Popover
+  $('btn-templates-pop')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    hidePanel();
+    if (state.modelPopoverOpen) {
+      state.modelPopoverOpen = false;
+      renderModelPopover();
+    }
+    if (state.readingPopoverOpen) {
+      state.readingPopoverOpen = false;
+      renderReadingPopover();
+    }
+    state.templatesPopoverOpen = !state.templatesPopoverOpen;
+    if (!state.templatesPopoverOpen) closeTemplateEditor();
+    renderTemplatesPopover();
+  });
+  $('templates-popover')?.addEventListener('click', (e) => e.stopPropagation());
+  $('btn-tpl-close')?.addEventListener('click', () => {
+    state.templatesPopoverOpen = false;
+    closeTemplateEditor();
+    renderTemplatesPopover();
+  });
+  document.querySelectorAll('[data-tpl-scope]').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      state.templatesScope = tab.dataset.tplScope === 'global' ? 'global' : 'channel';
+      renderTemplatesPopover();
+    });
+  });
+  $('btn-tpl-new')?.addEventListener('click', () => {
+    openTemplateEditor({ scope: state.templatesScope });
+  });
+  $('btn-tpl-save-current')?.addEventListener('click', () => {
+    const cur = $('composer-input')?.value.trim() || '';
+    if (!cur) {
+      toast('입력창에 저장할 내용이 없습니다. 먼저 입력하거나 + 새 템플릿을 누르세요.');
+      openTemplateEditor({ scope: state.templatesScope });
+      return;
+    }
+    const autoTitle = cur.split(/\r?\n/)[0].slice(0, 36);
+    openTemplateEditor({ title: autoTitle, body: cur, scope: state.templatesScope });
+  });
+  $('btn-tpl-cancel')?.addEventListener('click', () => closeTemplateEditor());
+  $('btn-tpl-save')?.addEventListener('click', () => {
+    const title = $('tpl-edit-title')?.value.trim() || '';
+    const body = $('tpl-edit-body')?.value.trim() || '';
+    const scope = $('tpl-edit-scope')?.value === 'global' ? 'global' : 'channel';
+    const editId = $('tpl-edit-id')?.value.trim() || '';
+    if (!title || !body) {
+      toast('템플릿 제목과 내용을 모두 입력해 주세요.', true);
+      return;
+    }
+    const ch = getActiveChannel();
+    const list = loadPromptTemplates();
+    const record = {
+      id: editId || `tpl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      title: title.slice(0, 60),
+      body,
+      scope,
+      channelId: scope === 'channel' ? ch?.id || null : null,
+      updatedAt: Date.now(),
+    };
+    const next = editId ? list.map((x) => (x.id === editId ? record : x)) : [record, ...list];
+    savePromptTemplates(next);
+    state.templatesScope = scope;
+    closeTemplateEditor();
+    renderTemplatesPopover();
+    toast(editId ? '템플릿을 수정했습니다.' : '새 템플릿을 저장했습니다.');
   });
 
   // Popover provider tabs, presets & custom model add
@@ -7121,6 +7590,7 @@ function bindEvents() {
   textarea.addEventListener('input', () => {
     textarea.style.height = 'auto';
     textarea.style.height = `${Math.min(textarea.scrollHeight, 180)}px`;
+    syncMentionQuickBarActiveState();
   });
   textarea.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -7159,18 +7629,20 @@ function bindEvents() {
           body: { authorKind: 'owner', authorName: 'Owner', message: text, replyToId, noteOnly: true },
         });
       } else if (ch.running && state.composerMode === 'steer') {
+        const parsedSteer = parseSteerTarget(state.steerTargetModel);
         await api(`/api/channels/${encodeURIComponent(ch.id)}/steer`, {
           method: 'POST',
           body: {
             authorKind: 'owner',
             authorName: 'Owner',
-            model: state.steerTargetModel || null,
+            model: parsedSteer.model,
+            nodeId: parsedSteer.nodeId,
             message: text,
           },
         });
         toast(
-          state.steerTargetModel
-            ? `@${state.steerTargetModel} 에 실시간 개입 지시를 보냈습니다.`
+          parsedSteer.nodeId || parsedSteer.model
+            ? `${parsedSteer.nodeId ? `@${nodeIdentityInfo(parsedSteer.nodeId).hostname}` : `@${parsedSteer.model}`} 에 실시간 개입 지시를 보냈습니다.`
             : '실행 중인 모델에 실시간 개입 지시를 보냈습니다.'
         );
       } else if (ch.running) {
@@ -7278,75 +7750,106 @@ function bindEvents() {
     const nodeId = $('ins-orch-node')?.value || '';
     if (!nodeId) return null;
     const model = $('ins-orch-model')?.value || state.config?.defaults?.model || 'gpt-5.3-codex';
+    const effort = $('ins-orch-effort')?.value || null;
+    const autoDispatch = Boolean($('ins-orch-auto-dispatch')?.checked);
     const label = $('ins-orch-label')?.value.trim() || '';
     const instructions = $('ins-orch-instructions')?.value.trim() || '';
-    return { nodeId, model, label, instructions };
+    return { nodeId, model, effort, autoDispatch, label, instructions };
   };
 
   const populateInviteNodeFields = (nodeId) => {
     const n = getNode(nodeId);
     const modelSel = $('invite-node-model');
+    const effortSel = $('invite-node-effort');
     const cwdInput = $('invite-node-cwd');
     const ch = getActiveChannel();
     const existingPart = (ch?.participants || []).find((p) => p.nodeId === nodeId);
     if (cwdInput) cwdInput.value = existingPart?.cwd || n?.defaultCwd || '';
+    if (effortSel) effortSel.value = existingPart?.effort || '';
     if (modelSel) {
       const catalog = getCatalogForNode(nodeId);
       const items = catalog.length
         ? catalog
         : [{ id: state.config?.defaults?.model || 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex' }];
-      modelSel.innerHTML = items
+      const hasExisting = existingPart?.model && items.some((m) => m.id === existingPart.model);
+      const allItems = hasExisting
+        ? items
+        : existingPart?.model
+          ? [{ id: existingPart.model, displayName: existingPart.model }, ...items]
+          : items;
+      modelSel.innerHTML = allItems
         .map((m) => `<option value="${esc(m.id)}">${esc(m.displayName || m.id)} (${esc(m.id)})</option>`)
         .join('');
       const preferred =
         existingPart?.model ||
-        items.find((m) => m.provider !== 'antigravity' && m.isDefault)?.id ||
-        items[0]?.id ||
+        allItems.find((m) => m.provider !== 'antigravity' && m.isDefault)?.id ||
+        allItems[0]?.id ||
         '';
       if (preferred) modelSel.value = preferred;
     }
   };
 
-  const openInviteNodeModal = () => {
+  const openInviteNodeModal = (editNodeId = null) => {
     const ch = getActiveChannel();
     if (!ch) return;
     syncNodeSelectOptions();
+    const isEdit = Boolean(editNodeId);
+    state.inviteEditNodeId = isEdit ? editNodeId : null;
+    const titleEl = $('invite-node-title');
+    const submitBtn = $('btn-invite-node-submit');
+    if (titleEl) titleEl.textContent = isEdit ? '✎ 참여 PC 설정 편집' : '🖥️ PC 세션 초대';
+    if (submitBtn) submitBtn.textContent = isEdit ? '설정 저장' : '이 방에 초대';
     const sel = $('invite-node-select');
     if (sel) {
-      const partIds = new Set((ch.participants || []).map((p) => p.nodeId));
-      const nextPick =
-        state.nodes.find((n) => n.enabled !== false && !partIds.has(n.id))?.id ||
-        state.nodes[0]?.id ||
-        '';
-      if (nextPick) sel.value = nextPick;
+      if (isEdit) {
+        sel.value = editNodeId;
+        sel.disabled = true;
+      } else {
+        sel.disabled = false;
+        const partIds = new Set((ch.participants || []).map((p) => p.nodeId));
+        const nextPick =
+          state.nodes.find((n) => n.enabled !== false && !partIds.has(n.id))?.id ||
+          state.nodes[0]?.id ||
+          '';
+        if (nextPick) sel.value = nextPick;
+      }
       populateInviteNodeFields(sel.value);
     }
     openModal('modal-invite-node');
   };
+  window.__acOpenEditParticipant = (nodeId) => openInviteNodeModal(nodeId);
 
-  $('btn-invite-node')?.addEventListener('click', openInviteNodeModal);
-  $('btn-sidebar-invite-node')?.addEventListener('click', openInviteNodeModal);
+  $('btn-invite-node')?.addEventListener('click', () => openInviteNodeModal(null));
+  $('btn-sidebar-invite-node')?.addEventListener('click', () => openInviteNodeModal(null));
   $('invite-node-select')?.addEventListener('change', (e) => populateInviteNodeFields(e.target.value));
   $('invite-node-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const ch = getActiveChannel();
     if (!ch) return;
-    const nodeId = $('invite-node-select')?.value;
+    const nodeId = state.inviteEditNodeId || $('invite-node-select')?.value;
     const model = $('invite-node-model')?.value || null;
+    const effort = $('invite-node-effort')?.value || null;
     const cwd = $('invite-node-cwd')?.value.trim() || null;
+    const wasEdit = Boolean(state.inviteEditNodeId);
     if (!nodeId) return;
     try {
       const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/participants`, {
         method: 'POST',
-        body: { nodeId, model, cwd },
+        body: { nodeId, model, effort, cwd },
       });
       if (res?.channel) {
         upsertChannelLocal(res.channel);
         renderMemberSidebar();
         renderHeaderAndInspector();
       }
+      state.inviteEditNodeId = null;
+      if ($('invite-node-select')) $('invite-node-select').disabled = false;
       closeModals();
-      toast(`${nodeIdentityInfo(nodeId).hostname} 세션을 이 방에 초대했습니다.`);
+      toast(
+        wasEdit
+          ? `${nodeIdentityInfo(nodeId).hostname} 참여 설정을 저장했습니다.`
+          : `${nodeIdentityInfo(nodeId).hostname} 세션을 이 방에 초대했습니다.`
+      );
     } catch (err) {
       toast(err.message, true);
     }
@@ -9306,7 +9809,7 @@ function buildSkillSuggestItems(query, replaceStart, replaceEnd, insertPrefix) {
 function suggest() {
   const pos = input.selectionStart,
     part = input.value.slice(0, pos);
-  const mention = part.match(/(?:^|\s)(@[\w:.-]*)$/)?.[1];
+  const mention = part.match(/(?:^|\s)(@[\p{L}\p{N}_:.-]*)$/u)?.[1];
   const dollarSkill = part.match(/^(\$[a-zA-Z0-9._-]*)$/)?.[1];
   const slashSkill = part.match(/^\/skill\s+([a-zA-Z0-9._-]*)$/i);
   const slashCmd = part.match(/^\/([a-z-]*)$/i);
@@ -9340,12 +9843,16 @@ function suggest() {
         ];
       });
     const specialItems = [];
-    if (ch?.orchestrator?.model && ('orchestrator'.includes(q) || '설계자'.includes(q))) {
-      specialItems.push([
-        `@orchestrator (🧭 ${ch.orchestrator.label || '설계자'})`,
-        () => insert('@orchestrator ', pos - mention.length, pos),
-        '🧭',
-      ]);
+    if (ch?.orchestrator?.model) {
+      const oHandle = getOrchestratorMentionHandle(ch);
+      const oLabel = String(ch.orchestrator.label || '설계자').toLowerCase();
+      if ('orchestrator'.includes(q) || '설계자'.includes(q) || oLabel.includes(q) || oHandle.toLowerCase().includes(q)) {
+        specialItems.push([
+          `@${oHandle} (🧭 ${ch.orchestrator.label || '설계자'}${ch.orchestrator.effort ? ` · ${ch.orchestrator.effort}` : ''})`,
+          () => insert(`@${oHandle} `, pos - mention.length, pos),
+          '🧭',
+        ]);
+      }
     }
     if ('all'.includes(q)) {
       const allDesc = invitedIds.size > 0 ? `@all (초대된 PC ${invitedIds.size}대 전체)` : '@all (전체 PC)';

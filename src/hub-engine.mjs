@@ -1254,7 +1254,7 @@ export class HubEngine extends EventEmitter {
     );
   }
 
-  inviteChannelNode(idOrSlug, { nodeId, model = null, cwd = null } = {}) {
+  inviteChannelNode(idOrSlug, { nodeId, model = null, cwd = null, effort = undefined } = {}) {
     const ch = this.store.getChannel(idOrSlug);
     if (!ch) throw new Error(`Channel not found: ${idOrSlug}`);
     const cleanNodeId = String(nodeId || '').trim();
@@ -1273,16 +1273,22 @@ export class HubEngine extends EventEmitter {
     const resolvedCwd = cwd && String(cwd).trim() ? String(cwd).trim() : nodeCfg.defaultCwd || ch.cwd;
 
     const existing = Array.isArray(ch.participants) ? ch.participants : [];
-    const alreadyIn = existing.some((p) => p.nodeId === cleanNodeId);
-    const nextParticipants = [
-      ...existing.filter((p) => p.nodeId !== cleanNodeId),
-      {
-        nodeId: cleanNodeId,
-        model: resolvedModel,
-        cwd: resolvedCwd,
-        addedAt: Date.now(),
-      },
-    ];
+    const prevEntry = existing.find((p) => p.nodeId === cleanNodeId) || null;
+    const alreadyIn = Boolean(prevEntry);
+    const nextEntry = {
+      nodeId: cleanNodeId,
+      model: resolvedModel,
+      cwd: resolvedCwd,
+      addedAt: prevEntry?.addedAt || Date.now(),
+    };
+    const rawEffort = effort === undefined ? prevEntry?.effort : effort;
+    if (rawEffort !== undefined && rawEffort !== null && String(rawEffort).trim()) {
+      nextEntry.effort = String(rawEffort).trim().toLowerCase();
+    }
+
+    const nextParticipants = alreadyIn
+      ? existing.map((p) => (p.nodeId === cleanNodeId ? nextEntry : p))
+      : [...existing, nextEntry];
     const updated = this.store.updateChannel(ch.id, { participants: nextParticipants });
     const enriched = this._enrichChannel(updated);
     const hostDisplay = nodeCfg.meta?.hostname || nodeCfg.label || cleanNodeId;
@@ -1291,7 +1297,7 @@ export class HubEngine extends EventEmitter {
         channelId: ch.id,
         authorKind: 'system',
         authorName: 'System',
-        message: `🖥️ **${hostDisplay}** (\`@${hostDisplay}\` / \`@${cleanNodeId}\`) PC 세션이 초대되었습니다 · 모델: \`${resolvedModel}\` · 경로: \`${resolvedCwd}\``,
+        message: `🖥️ **${hostDisplay}** (\`@${hostDisplay}\` / \`@${cleanNodeId}\`) PC 세션이 초대되었습니다 · 모델: \`${resolvedModel}\`${nextEntry.effort ? ` · Effort: \`${nextEntry.effort}\`` : ''} · 경로: \`${resolvedCwd}\``,
       });
     } else {
       this._broadcast('channel:upsert', enriched);
@@ -1399,21 +1405,25 @@ export class HubEngine extends EventEmitter {
     };
   }
 
-  resetChannelThread(idOrSlug, model = null, { workerNode = null } = {}) {
+  resetChannelThread(idOrSlug, model = null, { workerNode = null, nodeId = null } = {}) {
     this._assertWorkerTargetAllowed({ workerNode, channel: idOrSlug, action: 'reset_thread' });
     const ch = this.store.getChannel(idOrSlug);
     if (!ch) throw new Error(`Channel not found: ${idOrSlug}`);
 
     const target = model ? normalizeModelId(model) : null;
+    const targetNode = nodeId ? String(nodeId).trim() : null;
     const threads = { ...(ch.modelThreads || {}) };
     const seenSeq = { ...(ch.modelSeenSeq || {}) };
     const allKeys = [...new Set([...Object.keys(threads), ...Object.keys(seenSeq)])];
-    const toClear = target
-      ? allKeys.filter((k) => {
-          const parsed = this._parseThreadStoreKey(ch, k);
-          return k === target || parsed.model === target;
-        })
-      : allKeys;
+    const toClear =
+      target || targetNode
+        ? allKeys.filter((k) => {
+            const parsed = this._parseThreadStoreKey(ch, k);
+            const nodeMatch = !targetNode || parsed.nodeId === targetNode;
+            const modelMatch = !target || k === target || parsed.model === target;
+            return nodeMatch && modelMatch;
+          })
+        : allKeys;
 
     for (const k of toClear) {
       const { nodeId: tidNode, model: tidModel } = this._parseThreadStoreKey(ch, k);
@@ -1431,7 +1441,7 @@ export class HubEngine extends EventEmitter {
       delete seenSeq[k];
     }
 
-    if (!target) {
+    if (!target && !targetNode) {
       const last = this.store.listMessages(ch.id, { limit: 1 }).at(-1);
       if (last?.seq) this.carryoverAfterSeq.set(ch.id, last.seq);
       this.stopGoal(ch.id, { silent: true });
@@ -1443,12 +1453,22 @@ export class HubEngine extends EventEmitter {
       modelSeenSeq: seenSeq,
       threadId: threads[ch.model] || null,
     });
+    const nodeCfg = targetNode ? this.config.nodes?.[targetNode] : null;
+    const nodeLabel = nodeCfg?.meta?.hostname || nodeCfg?.label || targetNode;
+    const resetTargetDesc =
+      targetNode && target
+        ? `\`${nodeLabel}\` · \`${target}\``
+        : targetNode
+          ? `\`${nodeLabel}\` (\`@${targetNode}\`)`
+          : target
+            ? `\`${target}\``
+            : null;
     this.postNote({
       channelId: ch.id,
       authorKind: 'system',
       authorName: 'System',
-      message: target
-        ? `\`${target}\` 스레드가 초기화되었습니다. 다음 메시지부터 새 컨텍스트로 시작합니다.`
+      message: resetTargetDesc
+        ? `${resetTargetDesc} 스레드가 초기화되었습니다. 다음 메시지부터 새 컨텍스트로 시작합니다.`
         : '모든 모델 스레드가 초기화되었습니다. 다음 메시지부터 새 컨텍스트로 시작합니다.',
     });
     const enriched = this._enrichChannel(updated);
@@ -4925,9 +4945,13 @@ export class HubEngine extends EventEmitter {
     const ch = this.store.getChannel(channelId);
     if (!ch) throw new Error(`Channel not found: ${channelId}`);
     const normModel = model ? normalizeModelId(model) : null;
-    const targets = normModel
-      ? this._getChannelActiveTurns(ch.id).filter((t) => t.model === normModel && (!nodeId || t.nodeId === nodeId))
-      : this._getChannelActiveTurns(ch.id);
+    const cleanNodeId = nodeId ? String(nodeId).trim() : null;
+    const targets =
+      normModel || cleanNodeId
+        ? this._getChannelActiveTurns(ch.id).filter(
+            (t) => (!normModel || t.model === normModel) && (!cleanNodeId || t.nodeId === cleanNodeId)
+          )
+        : this._getChannelActiveTurns(ch.id);
 
     const steerable = targets.filter((t) => Boolean(t.turnId));
     if (steerable.length === 0) {
@@ -4998,22 +5022,30 @@ export class HubEngine extends EventEmitter {
     this._assertWorkerTargetAllowed({ workerNode, channel: channelId, action: 'interrupt' });
     const ch = this.store.getChannel(channelId);
     if (!ch) throw new Error(`Channel not found: ${channelId}`);
-    const hadGoal = !model && this.stopGoal(ch.id, { silent: true });
-    const hadRelay = !model && this.stopRelay(ch.id, { silent: true });
+    const cleanNodeId = nodeId ? String(nodeId).trim() : null;
+    const isScoped = Boolean(model || cleanNodeId);
+    const hadGoal = !isScoped && this.stopGoal(ch.id, { silent: true });
+    const hadRelay = !isScoped && this.stopRelay(ch.id, { silent: true });
     const normModel = model ? normalizeModelId(model) : null;
     const allActive = this._getChannelActiveTurns(ch.id);
-    if (normModel) {
-      const kPrimary = this._turnKey(ch.id, normModel, nodeId || ch.nodeId);
-      this.cancelledTurnKeys.add(kPrimary);
-      this.retryingTurns.delete(kPrimary);
+    if (normModel || cleanNodeId) {
+      if (normModel) {
+        const kPrimary = this._turnKey(ch.id, normModel, cleanNodeId || ch.nodeId);
+        this.cancelledTurnKeys.add(kPrimary);
+        this.retryingTurns.delete(kPrimary);
+      }
       for (const t of allActive) {
-        if (t.model === normModel && (!nodeId || t.nodeId === nodeId)) {
+        if ((!normModel || t.model === normModel) && (!cleanNodeId || t.nodeId === cleanNodeId)) {
           this.cancelledTurnKeys.add(t.turnKey);
           this.retryingTurns.delete(t.turnKey);
         }
       }
       for (const [k, r] of [...this.retryingTurns.entries()]) {
-        if (r.channelId === ch.id && r.model === normModel && (!nodeId || r.nodeId === nodeId)) {
+        if (
+          r.channelId === ch.id &&
+          (!normModel || r.model === normModel) &&
+          (!cleanNodeId || r.nodeId === cleanNodeId)
+        ) {
           this.cancelledTurnKeys.add(k);
           this.retryingTurns.delete(k);
         }
@@ -5028,11 +5060,12 @@ export class HubEngine extends EventEmitter {
         }
       }
     }
-    const targets = normModel
-      ? allActive.filter((t) => t.model === normModel && (!nodeId || t.nodeId === nodeId))
-      : allActive;
+    const targets =
+      normModel || cleanNodeId
+        ? allActive.filter((t) => (!normModel || t.model === normModel) && (!cleanNodeId || t.nodeId === cleanNodeId))
+        : allActive;
 
-    if (!normModel && this.store.listQueue(ch.id).length > 0) {
+    if (!isScoped && this.store.listQueue(ch.id).length > 0) {
       this.pausedQueues.add(ch.id);
       this._clearDrainTimer(ch.id);
     }

@@ -1861,7 +1861,10 @@ export function createHubServer({
         if (sub === 'reset-thread' && method === 'POST') {
           if (!assertAdmin(auth, res)) return;
           const body = await readJsonBody(req);
-          const channel = engine.resetChannelThread(chRef, body.model || null, { workerNode: body.workerNode || null });
+          const channel = engine.resetChannelThread(chRef, body.model || null, {
+            workerNode: body.workerNode || null,
+            nodeId: body.nodeId || null,
+          });
           return sendJson(res, 200, { channel });
         }
         if (sub === 'wait' && method === 'GET') {

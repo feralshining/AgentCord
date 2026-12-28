@@ -876,6 +876,37 @@ test('2-6. Scoped invites, WS isolation, cross-node parallel @nodeId, orchestrat
   assert.ok(winBDispatched, 'expected win-b to be auto-dispatched from orchestrator reply mentioning @win-b');
   assert.match(winBDispatched.content, /effort=low/, 'worker must run at its own low effort');
 
+  // Participant invite upsert supports effort & preserves order/addedAt
+  const beforeEditWinB = (await (await fetch(`${base}/api/channels/${roomAlpha.id}`, { headers: adminHeaders })).json()).channel;
+  const origWinBAddedAt = beforeEditWinB.participants.find((p) => p.nodeId === 'win-b')?.addedAt;
+  const editPartRes = await fetch(`${base}/api/channels/${roomAlpha.id}/participants`, {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nodeId: 'win-b', model: 'gpt-5.3-codex', effort: 'medium', cwd: workDir }),
+  });
+  assert.equal(editPartRes.status, 200);
+  const editPartJson = await editPartRes.json();
+  const updatedWinB = editPartJson.channel.participants.find((p) => p.nodeId === 'win-b');
+  assert.equal(updatedWinB.model, 'gpt-5.3-codex');
+  assert.equal(updatedWinB.effort, 'medium');
+  if (origWinBAddedAt) assert.equal(updatedWinB.addedAt, origWinBAddedAt);
+
+  // Per-node reset-thread clears ONLY target nodeId thread, keeping sibling node thread intact
+  const chBeforeReset = (await (await fetch(`${base}/api/channels/${roomAlpha.id}`, { headers: adminHeaders })).json()).channel;
+  const keysBeforeReset = Object.keys(chBeforeReset.modelThreads || {});
+  assert.ok(keysBeforeReset.some((k) => k.startsWith('win-a::')), 'expected win-a thread before scoped reset');
+  assert.ok(keysBeforeReset.some((k) => k.startsWith('win-b::')), 'expected win-b thread before scoped reset');
+  const scopedResetRes = await fetch(`${base}/api/channels/${roomAlpha.id}/reset-thread`, {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nodeId: 'win-b' }),
+  });
+  assert.equal(scopedResetRes.status, 200);
+  const scopedResetJson = await scopedResetRes.json();
+  const keysAfterReset = Object.keys(scopedResetJson.channel.modelThreads || {});
+  assert.ok(keysAfterReset.some((k) => k.startsWith('win-a::')), 'win-a thread must remain after resetting win-b only');
+  assert.ok(!keysAfterReset.some((k) => k.startsWith('win-b::')), 'win-b thread must be cleared after scoped reset');
+
   // Kick win-b from room-alpha
   const kickRes = await fetch(`${base}/api/channels/${roomAlpha.id}/participants/win-b`, {
     method: 'DELETE',
