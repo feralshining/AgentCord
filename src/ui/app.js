@@ -2338,7 +2338,7 @@ function renderHeaderAndInspector() {
   pill.textContent = activeNodeInfo.hostname;
   pill.className = `node-pill ${nodeClass(ch.nodeId)}${isMentionRoom ? ' hidden' : ''}`;
   pill.style.setProperty('--node-accent', activeNodeInfo.color);
-  document.querySelector('.model-picker-anchor')?.classList.toggle('hidden', isMentionRoom);
+  $('btn-model-picker')?.classList.toggle('hidden', isMentionRoom);
   $('active-cwd-pill')?.classList.toggle('hidden', isMentionRoom);
   $('hdr-effort')?.classList.toggle('hidden', isMentionRoom);
   $('btn-hdr-fast')?.classList.toggle('hidden', isMentionRoom);
@@ -7896,8 +7896,18 @@ function bindEvents() {
     if (state.me?.isAdmin === false) return;
     setSidebarTab('settings');
   });
-  $('btn-ins-edit-models-quick')?.addEventListener('click', () => {
-    state.modelPopoverOpen = true;
+  $('btn-ins-edit-models-quick')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    hidePanel();
+    if (state.readingPopoverOpen) {
+      state.readingPopoverOpen = false;
+      renderReadingPopover();
+    }
+    if (state.templatesPopoverOpen) {
+      state.templatesPopoverOpen = false;
+      renderTemplatesPopover();
+    }
+    state.modelPopoverOpen = !state.modelPopoverOpen;
     renderModelPopover();
   });
   document.querySelectorAll('[data-trigger-btn]').forEach((btn) => {

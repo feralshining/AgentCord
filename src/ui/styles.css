@@ -8317,13 +8317,15 @@ details:not([open]) > .ins-fold-summary::after {
   color: var(--text-muted, #949ba4);
   line-height: 1.5;
 }
-.chat-header-left {
-  overflow: hidden;
-}
 .hdr-orch-pill {
   max-width: 240px;
+  min-width: 0;
+  flex-shrink: 1;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.hdr-trigger-pill {
+  flex-shrink: 0;
 }
 @media (max-width: 760px) {
   #hdr-trigger-pill,
