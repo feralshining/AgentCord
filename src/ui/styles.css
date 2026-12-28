@@ -7958,8 +7958,51 @@ details:not([open]) > .ins-fold-summary::after {
 }
 
 /* --- Multi-PC Group Chat Polish, Effort Badges, Live Status & Templates --- */
-.composer-box {
+.composer-wrap {
   position: relative;
+  z-index: 30;
+}
+.member-card-2row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 7px 8px;
+}
+.member-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.member-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.member-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.member-node-id-tag {
+  font-size: 10.5px;
+  color: var(--text-muted, #949ba4);
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+.member-card-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.member-card-tools .member-kick-btn {
+  width: 22px;
+  height: 22px;
 }
 .composer-right-controls {
   display: inline-flex;
@@ -8158,8 +8201,8 @@ details:not([open]) > .ins-fold-summary::after {
 }
 .templates-popover {
   position: absolute;
-  right: 8px;
-  bottom: calc(100% + 8px);
+  right: 16px;
+  bottom: calc(100% + 4px);
   width: min(410px, calc(100vw - 24px));
   max-height: min(460px, 64dvh);
   display: flex;
@@ -8168,7 +8211,7 @@ details:not([open]) > .ins-fold-summary::after {
   border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
   border-radius: 12px;
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.48);
-  z-index: 65;
+  z-index: 80;
   overflow: hidden;
 }
 .tpl-pop-head {

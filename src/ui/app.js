@@ -2332,12 +2332,15 @@ function renderHeaderAndInspector() {
   const models = getChannelModels(ch);
 
   $('active-channel-name').textContent = ch.name;
+  const isMentionRoom = ch.triggerMode === 'mention';
   const pill = $('active-node-pill');
   const activeNodeInfo = nodeIdentityInfo(ch.nodeId);
   pill.textContent = activeNodeInfo.hostname;
-  pill.className = `node-pill ${nodeClass(ch.nodeId)}`;
+  pill.className = `node-pill ${nodeClass(ch.nodeId)}${isMentionRoom ? ' hidden' : ''}`;
   pill.style.setProperty('--node-accent', activeNodeInfo.color);
-  $('hdr-trigger-pill')?.classList.toggle('hidden', ch.triggerMode !== 'mention');
+  document.querySelector('.model-picker-anchor')?.classList.toggle('hidden', isMentionRoom);
+  $('active-cwd-pill')?.classList.toggle('hidden', isMentionRoom);
+  $('hdr-trigger-pill')?.classList.toggle('hidden', !isMentionRoom);
   const orchPill = $('hdr-orch-pill');
   if (orchPill) {
     const hasOrch = Boolean(ch.orchestrator && ch.orchestrator.model);
@@ -4501,31 +4504,40 @@ function renderMemberSidebar() {
             ? `${modelSub} · ${runningTurn.phase || '응답 중...'}`
             : `${modelSub}${cwdSub ? ` · ${cwdSub}` : ''}`;
           return `
-            <div class="member-row member-node-row member-participant-row${runningTurn ? ' is-node-running' : ''}" style="--node-accent:${info.color}" title="${esc(`${info.hostname} (@${p.nodeId}) · 모델: ${p.model || '기본'}${p.effort ? ` · Effort: ${p.effort}` : ''} · 경로: ${cwdSub}`)}">
-              <div class="member-avatar-wrap">
-                <div class="avatar avatar-sm member-node-avatar" style="border-color:${info.color}">${osIcon(info.node || p.nodeId)}</div>
-                <span class="member-dot status-${esc(st)}"></span>
-              </div>
-              <div class="member-info">
-                <div class="member-name">
-                  <span class="member-node-title">${esc(info.hostname)}</span>
-                  ${effBadge}
-                  ${busyBadge}
+            <div class="member-row member-node-row member-participant-row member-card-2row${runningTurn ? ' is-node-running' : ''}" style="--node-accent:${info.color}" title="${esc(`${info.hostname} (@${p.nodeId}) · 모델: ${p.model || '기본'}${p.effort ? ` · Effort: ${p.effort}` : ''} · 경로: ${cwdSub}`)}">
+              <div class="member-card-top">
+                <div class="member-avatar-wrap">
+                  <div class="avatar avatar-sm member-node-avatar" style="border-color:${info.color}">${osIcon(info.node || p.nodeId)}</div>
+                  <span class="member-dot status-${esc(st)}"></span>
                 </div>
-                <div class="member-sub">${esc(subLine)}</div>
+                <div class="member-info">
+                  <div class="member-name">
+                    <span class="member-node-title">${esc(info.hostname)}</span>
+                    ${busyBadge}
+                  </div>
+                  <div class="member-sub">${esc(subLine)}</div>
+                </div>
+                <div class="member-node-actions">
+                  ${
+                    runningTurn
+                      ? `<button type="button" class="member-mini-btn stop" data-stop-node="${esc(p.nodeId)}" title="${esc(info.hostname)} 실행만 중단">■</button>`
+                      : ''
+                  }
+                  <button type="button" class="member-mention-btn" data-member-mention="${esc(info.hostname)}" title="@${esc(info.hostname)} 태그하여 별개 지시">@</button>
+                </div>
               </div>
-              <div class="member-node-actions">
-                ${
-                  runningTurn
-                    ? `<button type="button" class="member-mini-btn stop" data-stop-node="${esc(p.nodeId)}" title="${esc(info.hostname)} 실행만 중단">■</button>`
-                    : ''
-                }
-                <button type="button" class="member-mention-btn" data-member-mention="${esc(info.hostname)}" title="@${esc(info.hostname)} 태그하여 별개 지시">@</button>
+              <div class="member-card-foot">
+                <div class="member-card-badges">
+                  ${effBadge || '<span class="member-effort-pill">기본</span>'}
+                  <span class="member-node-id-tag">@${esc(p.nodeId)}</span>
+                </div>
                 ${
                   isAdmin
-                    ? `<button type="button" class="member-mini-btn${hasThread ? ' has-thread' : ''}" data-reset-node-thread="${esc(p.nodeId)}" title="${esc(info.hostname)} 스레드만 초기화 (다른 PC·설계자 유지)">↻</button>
-                       <button type="button" class="member-mini-btn" data-edit-participant="${esc(p.nodeId)}" title="모델 · Effort · 작업 경로 편집">✎</button>
-                       <button type="button" class="member-kick-btn" data-kick-participant="${esc(p.nodeId)}" title="이 방에서 내보내기">&times;</button>`
+                    ? `<div class="member-card-tools">
+                         <button type="button" class="member-mini-btn${hasThread ? ' has-thread' : ''}" data-reset-node-thread="${esc(p.nodeId)}" title="${esc(info.hostname)} 스레드만 초기화 (다른 PC·설계자 유지)">↻</button>
+                         <button type="button" class="member-mini-btn" data-edit-participant="${esc(p.nodeId)}" title="모델 · Effort · 작업 경로 편집">✎</button>
+                         <button type="button" class="member-kick-btn" data-kick-participant="${esc(p.nodeId)}" title="이 방에서 내보내기">&times;</button>
+                       </div>`
                     : ''
                 }
               </div>
@@ -4629,25 +4641,36 @@ function renderMemberSidebar() {
         ? `${oInfo.short} · ${oRunning.phase || '응답 중...'}`
         : `${oInfo.short} · ${modelShortLabel(ch.orchestrator.model)} · @${oHandle}`;
       orchListEl.innerHTML = `
-        <div class="member-row member-orch-row${oRunning ? ' is-node-running' : ''}" data-member-mention="${esc(oHandle)}" title="클릭하여 @${esc(oHandle)} 멘션 삽입">
-          <div class="member-avatar-wrap">
-            ${modelAvatar(ch.orchestrator.model, 'avatar-sm')}
-            <span class="member-dot status-${esc(oInfo.node?.status || 'online')}"></span>
+        <div class="member-row member-orch-row member-card-2row${oRunning ? ' is-node-running' : ''}" data-member-mention="${esc(oHandle)}" title="클릭하여 @${esc(oHandle)} 멘션 삽입">
+          <div class="member-card-top">
+            <div class="member-avatar-wrap">
+              ${modelAvatar(ch.orchestrator.model, 'avatar-sm')}
+              <span class="member-dot status-${esc(oInfo.node?.status || 'online')}"></span>
+            </div>
+            <div class="member-info">
+              <div class="member-name">${esc(oName)} <span class="role-tag tag-orch">🧭 설계자</span> ${oBusy}</div>
+              <div class="member-sub">${esc(oSub)}</div>
+            </div>
+            <div class="member-node-actions">
+              ${
+                oRunning
+                  ? `<button type="button" class="member-mini-btn stop" data-stop-orch="1" title="설계자 실행 중단">■</button>`
+                  : ''
+              }
+              <button type="button" class="member-mention-btn" data-member-mention="${esc(oHandle)}" title="@${esc(oHandle)} 입력">@</button>
+            </div>
           </div>
-          <div class="member-info">
-            <div class="member-name">${esc(oName)} <span class="role-tag tag-orch">🧭 설계자</span> ${oEff}${oAuto}${oBusy}</div>
-            <div class="member-sub">${esc(oSub)}</div>
-          </div>
-          <div class="member-node-actions">
-            ${
-              oRunning
-                ? `<button type="button" class="member-mini-btn stop" data-stop-orch="1" title="설계자 실행 중단">■</button>`
-                : ''
-            }
-            <button type="button" class="member-mention-btn" data-member-mention="${esc(oHandle)}" title="@${esc(oHandle)} 입력">@</button>
+          <div class="member-card-foot">
+            <div class="member-card-badges">
+              ${oEff}
+              ${oAuto}
+              <span class="member-node-id-tag">@${esc(oHandle)}</span>
+            </div>
             ${
               isAdmin
-                ? `<button type="button" class="member-mini-btn" data-reset-orch-thread="1" title="설계자 스레드만 초기화 (워커 PC 유지)">↻</button>`
+                ? `<div class="member-card-tools">
+                     <button type="button" class="member-mini-btn" data-reset-orch-thread="1" title="설계자 스레드만 초기화 (워커 PC 유지)">↻</button>
+                   </div>`
                 : ''
             }
           </div>
