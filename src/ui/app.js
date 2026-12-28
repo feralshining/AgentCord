@@ -1610,6 +1610,14 @@ function renderMentionQuickBar() {
 
   const participants = Array.isArray(ch.participants) ? ch.participants : [];
   for (const p of participants) {
+    // Avoid duplicate chip when the orchestrator runs on the same node+model
+    if (
+      ch.orchestrator?.model &&
+      ch.orchestrator.nodeId === p.nodeId &&
+      (!p.model || p.model === ch.orchestrator.model)
+    ) {
+      continue;
+    }
     const info = nodeIdentityInfo(p.nodeId);
     const isBusy = busyNodes.has(p.nodeId);
     const isOffline = info.node?.status && info.node.status !== 'online';

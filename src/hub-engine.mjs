@@ -2745,8 +2745,16 @@ export class HubEngine extends EventEmitter {
       } else if (mentions.mentionedNodeIds.length > 0) {
         for (const nId of mentions.mentionedNodeIds) {
           const p = participantMap.get(nId);
-          const m = explicitModels ? targetModels[0] : p?.model || ch.model || this.config.defaults.model;
-          pushTarget(nId, m, null, p?.cwd || null, p?.effort || null);
+          const isOrchNode =
+            Boolean(ch.orchestrator && ch.orchestrator.nodeId === nId) &&
+            (!explicitModels || normalizeModelId(targetModels[0]) === normalizeModelId(ch.orchestrator.model));
+          const m = explicitModels
+            ? targetModels[0]
+            : isOrchNode
+              ? ch.orchestrator.model
+              : p?.model || ch.model || this.config.defaults.model;
+          const eff = isOrchNode ? ch.orchestrator.effort || p?.effort || null : p?.effort || null;
+          pushTarget(nId, m, isOrchNode ? ch.orchestrator : null, p?.cwd || null, eff);
         }
       }
     } else if (mentions.mentionedModels.length > 0 && ch.triggerMode === 'mention') {
@@ -5437,7 +5445,15 @@ export class HubEngine extends EventEmitter {
       }
     } else if (finalStatus === 'completed') {
       this._scheduleQueueDrain(turnState.channelId, 260);
-      if (turnState.orchestratorRole?.autoDispatch && !turnState.isAutoDispatched && content.trim()) {
+      const latestChForDispatch = this.store.getChannel(turnState.channelId);
+      const effectiveOrchAutoDispatch =
+        Boolean(turnState.orchestratorRole?.autoDispatch) ||
+        Boolean(
+          latestChForDispatch?.orchestrator?.autoDispatch &&
+            latestChForDispatch.orchestrator.nodeId === turnState.nodeId &&
+            normalizeModelId(latestChForDispatch.orchestrator.model) === normalizeModelId(turnState.model)
+        );
+      if (effectiveOrchAutoDispatch && !turnState.isAutoDispatched && content.trim()) {
         this._scheduleOrchestratorAutoDispatch(turnState, content);
       }
     }

@@ -876,6 +876,25 @@ test('2-6. Scoped invites, WS isolation, cross-node parallel @nodeId, orchestrat
   assert.ok(winBDispatched, 'expected win-b to be auto-dispatched from orchestrator reply mentioning @win-b');
   assert.match(winBDispatched.content, /effort=low/, 'worker must run at its own low effort');
 
+  // Mentioning the orchestrator by its node ID (@win-a) instead of @Lead must STILL preserve orchestrator role & autoDispatch!
+  const beforeNodeOrchMsgs = (await (await fetch(`${base}/api/channels/${roomAlpha.id}/messages?limit=50`, { headers: adminHeaders })).json()).messages;
+  const beforeNodeOrchSeq = beforeNodeOrchMsgs.reduce((acc, m) => Math.max(acc, m.seq || 0), 0);
+  const nodeOrchRes = await fetch(`${base}/api/channels/${roomAlpha.id}/send`, {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '@win-a MOCK_DISPATCH_NODE:win-b', wait: true }),
+  });
+  assert.equal(nodeOrchRes.status, 200);
+  let winBDispatchedViaNode = null;
+  for (let i = 0; i < 40; i++) {
+    const afterMsgs = (await (await fetch(`${base}/api/channels/${roomAlpha.id}/messages?limit=50`, { headers: adminHeaders })).json()).messages;
+    const newer = afterMsgs.filter((m) => (m.seq || 0) > beforeNodeOrchSeq);
+    winBDispatchedViaNode = newer.find((m) => m.nodeId === 'win-b' && m.status === 'completed');
+    if (winBDispatchedViaNode) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(winBDispatchedViaNode, 'mentioning orchestrator by node ID (@win-a) must still auto-dispatch @win-b');
+
   // Participant invite upsert supports effort & preserves order/addedAt
   const beforeEditWinB = (await (await fetch(`${base}/api/channels/${roomAlpha.id}`, { headers: adminHeaders })).json()).channel;
   const origWinBAddedAt = beforeEditWinB.participants.find((p) => p.nodeId === 'win-b')?.addedAt;
