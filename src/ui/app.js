@@ -1539,7 +1539,7 @@ function syncNodeSelectOptions() {
       return `<option value="${esc(n.id)}">${esc(info.hostname)} (@${esc(n.id)})${esc(suffix)}</option>`;
     })
     .join('');
-  for (const selId of ['ins-node', 'new-ch-node', 'handoff-node', 'import-codex-node']) {
+  for (const selId of ['ins-node', 'new-ch-node', 'handoff-node', 'import-codex-node', 'invite-node-select']) {
     const sel = $(selId);
     if (!sel) continue;
     const prev = sel.value;
@@ -4212,6 +4212,74 @@ function renderMemberSidebar() {
   ];
 
   const ch = getActiveChannel();
+  const participants = Array.isArray(ch?.participants) ? ch.participants : [];
+  const participantSet = new Set(participants.map((p) => p.nodeId));
+  const partTitleEl = $('participants-title');
+  const partListEl = $('member-participants');
+  if (partTitleEl) partTitleEl.textContent = `👥 이 방 참여 PC (${participants.length})`;
+  if (partListEl) {
+    if (participants.length === 0) {
+      partListEl.innerHTML = `<div class="member-empty-hint">초대된 PC 세션이 없습니다. <strong>+ PC 초대</strong>로 PC를 추가하고 <code>@DESKTOP-...</code>로 별개 지시하세요.</div>`;
+    } else {
+      partListEl.innerHTML = participants
+        .map((p) => {
+          const info = nodeIdentityInfo(p.nodeId);
+          const st = info.node?.status || 'offline';
+          const modelSub = p.model ? modelShortLabel(p.model) : '';
+          const cwdSub = p.cwd ? p.cwd : info.node?.defaultCwd || '';
+          const isAdmin = state.me?.isAdmin !== false;
+          return `
+            <div class="member-row member-node-row member-participant-row" style="--node-accent:${info.color}" title="${esc(`${info.hostname} (@${p.nodeId}) · 모델: ${p.model || '기본'} · 경로: ${cwdSub}`)}">
+              <div class="member-avatar-wrap">
+                <div class="avatar avatar-sm member-node-avatar" style="border-color:${info.color}">${osIcon(info.node || p.nodeId)}</div>
+                <span class="member-dot status-${esc(st)}"></span>
+              </div>
+              <div class="member-info">
+                <div class="member-name">
+                  <span class="member-node-title">${esc(info.hostname)}</span>
+                </div>
+                <div class="member-sub">${esc(modelSub)}${cwdSub ? ` · ${esc(cwdSub)}` : ''}</div>
+              </div>
+              <div class="member-node-actions">
+                <button type="button" class="member-mention-btn" data-member-mention="${esc(info.hostname)}" title="@${esc(info.hostname)} 태그하여 별개 지시">@</button>
+                ${
+                  isAdmin
+                    ? `<button type="button" class="member-kick-btn" data-kick-participant="${esc(p.nodeId)}" title="이 방에서 내보내기">&times;</button>`
+                    : ''
+                }
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+
+      partListEl.querySelectorAll('[data-member-mention]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          insertQuickMention(btn.dataset.memberMention);
+        });
+      });
+      partListEl.querySelectorAll('[data-kick-participant]').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          if (!ch) return;
+          const targetId = btn.dataset.kickParticipant;
+          try {
+            const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/participants/${encodeURIComponent(targetId)}`, {
+              method: 'DELETE',
+            });
+            if (res?.channel) {
+              upsertChannelLocal(res.channel);
+              renderMemberSidebar();
+            }
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+    }
+  }
+
   const orchSec = $('sec-sidebar-orch');
   const orchListEl = $('member-channel-orch');
   if (orchSec && orchListEl) {
@@ -4271,6 +4339,8 @@ function renderMemberSidebar() {
         n.status === 'online'
           ? `온라인${n.latencyMs != null ? ` · ${n.latencyMs}ms` : ''} · Codex ${cCnt}${aCnt ? ` · AGY ${aCnt}` : ''}`
           : n.lastError || n.status;
+      const isInvited = participantSet.has(n.id);
+      const isAdmin = state.me?.isAdmin !== false;
       return `
         <div class="member-row member-node-row ${isPrimary ? 'is-channel-primary' : ''}" style="--node-accent:${info.color}" title="${esc(`${info.hostname} (@${n.id}) — Codex: ${n.codexStatus || n.status} (${cCnt}), AGY: ${n.agyStatus || 'offline'} (${aCnt})`)}">
           <div class="member-avatar-wrap">
@@ -4280,14 +4350,19 @@ function renderMemberSidebar() {
           <div class="member-info">
             <div class="member-name">
               <span class="member-node-title">${esc(info.hostname)}</span>
-              ${isPrimary && ch.triggerMode !== 'mention' ? '<span class="role-tag tag-codex">기본</span>' : ''}
+              ${isInvited ? '<span class="role-tag tag-member">참여 중</span>' : isPrimary && ch.triggerMode !== 'mention' ? '<span class="role-tag tag-codex">기본</span>' : ''}
             </div>
             <div class="member-sub"><code>@${esc(n.id)}</code> · ${esc(statusText)}</div>
           </div>
           <div class="member-node-actions">
             ${
+              !isInvited && isAdmin && n.enabled !== false && ch
+                ? `<button type="button" class="member-invite-mini-btn" data-quick-invite-node="${esc(n.id)}" title="이 방에 ${esc(info.hostname)} 초대">+초대</button>`
+                : ''
+            }
+            ${
               n.enabled !== false
-                ? `<button type="button" class="member-mention-btn" data-member-mention="${esc(n.id)}" title="@${esc(n.id)} 멘션 삽입">@</button>`
+                ? `<button type="button" class="member-mention-btn" data-member-mention="${esc(info.hostname)}" title="@${esc(info.hostname)} 태그하여 별개 지시">@</button>`
                 : ''
             }
             ${
@@ -4300,6 +4375,29 @@ function renderMemberSidebar() {
       `;
     })
     .join('');
+
+  $('member-nodes')
+    .querySelectorAll('[data-quick-invite-node]')
+    .forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!ch) return;
+        const targetId = btn.dataset.quickInviteNode;
+        try {
+          const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/participants`, {
+            method: 'POST',
+            body: { nodeId: targetId },
+          });
+          if (res?.channel) {
+            upsertChannelLocal(res.channel);
+            renderMemberSidebar();
+            toast(`${nodeIdentityInfo(targetId).hostname} 세션을 이 방에 초대했습니다.`);
+          }
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
 
   $('member-nodes')
     .querySelectorAll('[data-member-mention]')
@@ -7185,6 +7283,75 @@ function bindEvents() {
     return { nodeId, model, label, instructions };
   };
 
+  const populateInviteNodeFields = (nodeId) => {
+    const n = getNode(nodeId);
+    const modelSel = $('invite-node-model');
+    const cwdInput = $('invite-node-cwd');
+    const ch = getActiveChannel();
+    const existingPart = (ch?.participants || []).find((p) => p.nodeId === nodeId);
+    if (cwdInput) cwdInput.value = existingPart?.cwd || n?.defaultCwd || '';
+    if (modelSel) {
+      const catalog = getCatalogForNode(nodeId);
+      const items = catalog.length
+        ? catalog
+        : [{ id: state.config?.defaults?.model || 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex' }];
+      modelSel.innerHTML = items
+        .map((m) => `<option value="${esc(m.id)}">${esc(m.displayName || m.id)} (${esc(m.id)})</option>`)
+        .join('');
+      const preferred =
+        existingPart?.model ||
+        items.find((m) => m.provider !== 'antigravity' && m.isDefault)?.id ||
+        items[0]?.id ||
+        '';
+      if (preferred) modelSel.value = preferred;
+    }
+  };
+
+  const openInviteNodeModal = () => {
+    const ch = getActiveChannel();
+    if (!ch) return;
+    syncNodeSelectOptions();
+    const sel = $('invite-node-select');
+    if (sel) {
+      const partIds = new Set((ch.participants || []).map((p) => p.nodeId));
+      const nextPick =
+        state.nodes.find((n) => n.enabled !== false && !partIds.has(n.id))?.id ||
+        state.nodes[0]?.id ||
+        '';
+      if (nextPick) sel.value = nextPick;
+      populateInviteNodeFields(sel.value);
+    }
+    openModal('modal-invite-node');
+  };
+
+  $('btn-invite-node')?.addEventListener('click', openInviteNodeModal);
+  $('btn-sidebar-invite-node')?.addEventListener('click', openInviteNodeModal);
+  $('invite-node-select')?.addEventListener('change', (e) => populateInviteNodeFields(e.target.value));
+  $('invite-node-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ch = getActiveChannel();
+    if (!ch) return;
+    const nodeId = $('invite-node-select')?.value;
+    const model = $('invite-node-model')?.value || null;
+    const cwd = $('invite-node-cwd')?.value.trim() || null;
+    if (!nodeId) return;
+    try {
+      const res = await api(`/api/channels/${encodeURIComponent(ch.id)}/participants`, {
+        method: 'POST',
+        body: { nodeId, model, cwd },
+      });
+      if (res?.channel) {
+        upsertChannelLocal(res.channel);
+        renderMemberSidebar();
+        renderHeaderAndInspector();
+      }
+      closeModals();
+      toast(`${nodeIdentityInfo(nodeId).hostname} 세션을 이 방에 초대했습니다.`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
   document.querySelectorAll('[data-sidebar-tab]').forEach((btn) => {
     btn.addEventListener('click', () => setSidebarTab(btn.dataset.sidebarTab));
   });
@@ -9145,13 +9312,53 @@ function suggest() {
   const slashCmd = part.match(/^\/([a-z-]*)$/i);
   let items = [];
   if (mention && !part.split('\n').at(-1).startsWith('>') && (part.match(/`/g) || []).length % 2 === 0) {
-    items = ['all', ...modelIds()]
-      .filter((id) => id.toLowerCase().includes(mention.slice(1).toLowerCase()))
+    const q = mention.slice(1).toLowerCase();
+    const ch = getActiveChannel();
+    const invitedIds = new Set((ch?.participants || []).map((p) => p.nodeId));
+    const enabledNodes = state.nodes.filter((n) => n.enabled !== false);
+    const orderedNodes = [
+      ...enabledNodes.filter((n) => invitedIds.has(n.id)),
+      ...enabledNodes.filter((n) => !invitedIds.has(n.id)),
+    ];
+    const nodeItems = orderedNodes
+      .filter((n) => {
+        const info = nodeIdentityInfo(n);
+        return (
+          info.hostname.toLowerCase().includes(q) ||
+          n.id.toLowerCase().includes(q) ||
+          info.short.toLowerCase().includes(q)
+        );
+      })
+      .map((n) => {
+        const info = nodeIdentityInfo(n);
+        const tag = info.hostname;
+        const suffix = invitedIds.has(n.id) ? ' · 이 방 참여' : '';
+        return [
+          `@${tag} (@${n.id}${suffix})`,
+          () => insert('@' + tag + ' ', pos - mention.length, pos),
+          osIcon(n),
+        ];
+      });
+    const specialItems = [];
+    if (ch?.orchestrator?.model && ('orchestrator'.includes(q) || '설계자'.includes(q))) {
+      specialItems.push([
+        `@orchestrator (🧭 ${ch.orchestrator.label || '설계자'})`,
+        () => insert('@orchestrator ', pos - mention.length, pos),
+        '🧭',
+      ]);
+    }
+    if ('all'.includes(q)) {
+      const allDesc = invitedIds.size > 0 ? `@all (초대된 PC ${invitedIds.size}대 전체)` : '@all (전체 PC)';
+      specialItems.push([allDesc, () => insert('@all ', pos - mention.length, pos), '⚡']);
+    }
+    const modelItems = modelIds()
+      .filter((id) => id.toLowerCase().includes(q))
       .map((id) => [
         '@' + id,
         () => insert('@' + id + ' ', pos - mention.length, pos),
-        id === 'all' ? '◉' : modelAvatar(id, 'avatar-xs'),
+        modelAvatar(id, 'avatar-xs'),
       ]);
+    items = [...nodeItems, ...specialItems, ...modelItems];
   } else if (slashSkill) {
     items = buildSkillSuggestItems(slashSkill[1], 0, pos, '/skill ');
   } else if (dollarSkill) {

@@ -1554,12 +1554,27 @@ export function createHubServer({
         }
       }
 
+      // Channel participant sub-routes: /api/channels/:id/participants/:nodeId
+      const participantMatch = pathname.match(/^\/api\/channels\/([^/]+)\/participants\/([^/]+)$/);
+      if (participantMatch && method === 'DELETE') {
+        if (!assertAdmin(auth, res)) return;
+        const chRef = decodeURIComponent(participantMatch[1]);
+        const targetNodeId = decodeURIComponent(participantMatch[2]);
+        return sendJson(res, 200, { channel: engine.removeChannelNode(chRef, targetNodeId) });
+      }
+
       const chMatch = pathname.match(
-        /^\/api\/channels\/([^/]+)(?:\/(messages|send|steer|interrupt|reset-thread|export|pins|wait|compact|fork|undo|checkpoint|queue|invites|uploads|media|files))?$/
+        /^\/api\/channels\/([^/]+)(?:\/(messages|send|steer|interrupt|reset-thread|export|pins|wait|compact|fork|undo|checkpoint|queue|invites|participants|uploads|media|files))?$/
       );
       if (chMatch) {
         const chRef = decodeURIComponent(chMatch[1]);
         const sub = chMatch[2] || null;
+
+        if (sub === 'participants' && method === 'POST') {
+          if (!assertAdmin(auth, res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, { channel: engine.inviteChannelNode(chRef, body) });
+        }
 
         if (sub === 'invites' && method === 'POST') {
           if (!assertAdmin(auth, res)) return;

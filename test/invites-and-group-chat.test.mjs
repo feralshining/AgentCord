@@ -766,4 +766,72 @@ test('2-6. Scoped invites, WS isolation, cross-node parallel @nodeId, orchestrat
   assert.match(expMd, /Orchestrator: `mac \/ agy:gemini-2\.5-pro`/);
   assert.match(expMd, /Alice Park/);
   assert.match(expMd, /👍 1/);
+
+  // --- 7. PC Session Invite (Participants) + Single-PC @hostname Targeted Instruction ---
+  // Give win-a a realistic hostname label/meta
+  await fetch(`${base}/api/nodes/win-a`, {
+    method: 'PATCH',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label: 'DESKTOP-TEST-A', short: 'TSTA', meta: { hostname: 'DESKTOP-TEST-A' } }),
+  });
+  await fetch(`${base}/api/nodes/win-b`, {
+    method: 'PATCH',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label: 'DESKTOP-TEST-B', short: 'TSTB', meta: { hostname: 'DESKTOP-TEST-B' } }),
+  });
+
+  // Invite ONLY win-a and win-b into room-alpha (not mac)
+  const invARes = await fetch(`${base}/api/channels/${roomAlpha.id}/participants`, {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nodeId: 'win-a', model: 'gpt-5.3-codex', cwd: workDir }),
+  });
+  assert.equal(invARes.status, 200);
+  const invBRes = await fetch(`${base}/api/channels/${roomAlpha.id}/participants`, {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nodeId: 'win-b', model: 'gpt-5.2-codex', cwd: workDir }),
+  });
+  assert.equal(invBRes.status, 200);
+  const invBJson = await invBRes.json();
+  assert.equal(invBJson.channel.participants.length, 2);
+
+  // Tag ONLY ONE PC by hostname (@DESKTOP-TEST-B) -> ONLY win-b executes using its invited model (gpt-5.2-codex)!
+  const singleTagRes = await fetch(`${base}/api/channels/${roomAlpha.id}/send`, {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '@DESKTOP-TEST-B only you handle this task', wait: true }),
+  });
+  assert.equal(singleTagRes.status, 200);
+  const singleTagData = await singleTagRes.json();
+  assert.equal(singleTagData.status, 'completed');
+  assert.equal(singleTagData.replies.length, 1);
+  assert.equal(singleTagData.replies[0].nodeId, 'win-b');
+  assert.equal(singleTagData.replies[0].model, 'gpt-5.2-codex');
+
+  // @all fans out ONLY to invited participants (win-a + win-b), NOT uninvited mac!
+  const allInvitedRes = await fetch(`${base}/api/channels/${roomAlpha.id}/send`, {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '@all report invited nodes only', wait: true }),
+  });
+  assert.equal(allInvitedRes.status, 200);
+  const allInvitedData = await allInvitedRes.json();
+  assert.equal(allInvitedData.status, 'completed');
+  assert.deepEqual(
+    allInvitedData.replies.map((r) => r.nodeId).sort(),
+    ['win-a', 'win-b']
+  );
+
+  // Kick win-b from room-alpha
+  const kickRes = await fetch(`${base}/api/channels/${roomAlpha.id}/participants/win-b`, {
+    method: 'DELETE',
+    headers: adminHeaders,
+  });
+  assert.equal(kickRes.status, 200);
+  const kickJson = await kickRes.json();
+  assert.deepEqual(
+    kickJson.channel.participants.map((p) => p.nodeId),
+    ['win-a']
+  );
 });

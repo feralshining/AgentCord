@@ -1252,10 +1252,95 @@ export class HubEngine extends EventEmitter {
     );
   }
 
+  inviteChannelNode(idOrSlug, { nodeId, model = null, cwd = null } = {}) {
+    const ch = this.store.getChannel(idOrSlug);
+    if (!ch) throw new Error(`Channel not found: ${idOrSlug}`);
+    const cleanNodeId = String(nodeId || '').trim();
+    if (!cleanNodeId || !this.nodes.has(cleanNodeId) || !this.config.nodes?.[cleanNodeId]) {
+      throw new Error(`Unknown node "${cleanNodeId}"`);
+    }
+    const nodeCfg = this.config.nodes[cleanNodeId];
+    const catalog = this.getModelCatalog(cleanNodeId);
+    const defaultNodeModel =
+      catalog.find((m) => m.provider !== 'antigravity' && m.isDefault)?.id ||
+      catalog.find((m) => m.provider !== 'antigravity')?.id ||
+      catalog[0]?.id ||
+      ch.model ||
+      this.config.defaults.model;
+    const resolvedModel = model && String(model).trim() ? normalizeModelId(model) : defaultNodeModel;
+    const resolvedCwd = cwd && String(cwd).trim() ? String(cwd).trim() : nodeCfg.defaultCwd || ch.cwd;
+
+    const existing = Array.isArray(ch.participants) ? ch.participants : [];
+    const alreadyIn = existing.some((p) => p.nodeId === cleanNodeId);
+    const nextParticipants = [
+      ...existing.filter((p) => p.nodeId !== cleanNodeId),
+      {
+        nodeId: cleanNodeId,
+        model: resolvedModel,
+        cwd: resolvedCwd,
+        addedAt: Date.now(),
+      },
+    ];
+    const updated = this.store.updateChannel(ch.id, { participants: nextParticipants });
+    const enriched = this._enrichChannel(updated);
+    const hostDisplay = nodeCfg.meta?.hostname || nodeCfg.label || cleanNodeId;
+    if (!alreadyIn) {
+      this.postNote({
+        channelId: ch.id,
+        authorKind: 'system',
+        authorName: 'System',
+        message: `🖥️ **${hostDisplay}** (\`@${hostDisplay}\` / \`@${cleanNodeId}\`) PC 세션이 초대되었습니다 · 모델: \`${resolvedModel}\` · 경로: \`${resolvedCwd}\``,
+      });
+    } else {
+      this._broadcast('channel:upsert', enriched);
+    }
+    return this._enrichChannel(this.store.getChannel(ch.id));
+  }
+
+  removeChannelNode(idOrSlug, nodeId) {
+    const ch = this.store.getChannel(idOrSlug);
+    if (!ch) throw new Error(`Channel not found: ${idOrSlug}`);
+    const cleanNodeId = String(nodeId || '').trim();
+    const existing = Array.isArray(ch.participants) ? ch.participants : [];
+    const had = existing.some((p) => p.nodeId === cleanNodeId);
+    if (!had) return this._enrichChannel(ch);
+    const nextParticipants = existing.filter((p) => p.nodeId !== cleanNodeId);
+    this.store.updateChannel(ch.id, { participants: nextParticipants });
+    const nodeCfg = this.config.nodes?.[cleanNodeId];
+    const hostDisplay = nodeCfg?.meta?.hostname || nodeCfg?.label || cleanNodeId;
+    this.postNote({
+      channelId: ch.id,
+      authorKind: 'system',
+      authorName: 'System',
+      message: `🚪 **${hostDisplay}** (\`@${cleanNodeId}\`) PC 세션이 이 방에서 나갔습니다.`,
+    });
+    return this._enrichChannel(this.store.getChannel(ch.id));
+  }
+
   _parseMessageMentions(text, ch) {
     const raw = String(text || '');
     const enabledNodes = Object.values(this.config.nodes || {}).filter((n) => n.enabled);
-    const enabledNodeMap = new Map(enabledNodes.map((n) => [n.id.toLowerCase(), n.id]));
+    const aliasToNodeId = new Map();
+    const registerAlias = (alias, id) => {
+      const clean = String(alias || '').trim().toLowerCase();
+      if (!clean || clean === 'all' || clean === 'orchestrator') return;
+      if (!aliasToNodeId.has(clean)) aliasToNodeId.set(clean, id);
+    };
+    // Exact node IDs get highest priority
+    for (const n of enabledNodes) registerAlias(n.id, n.id);
+    // Then hostnames (meta.hostname / label) so @DESKTOP-HBOOGT1 works natively
+    for (const n of enabledNodes) {
+      if (n.meta?.hostname) registerAlias(n.meta.hostname, n.id);
+      if (n.label && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(String(n.label).trim())) {
+        registerAlias(n.label, n.id);
+      }
+      const paren = String(n.label || '').match(/\(([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\)\s*$/);
+      if (paren?.[1]) registerAlias(paren[1], n.id);
+    }
+    // Then short codes (@HBOO, @O35K, @6NPK, @MAC)
+    for (const n of enabledNodes) {
+      if (n.short) registerAlias(n.short, n.id);
+    }
 
     const knownModels = new Map();
     for (const m of ch?.models || []) {
@@ -1285,8 +1370,8 @@ export class HubEngine extends EventEmitter {
         hasOrchestrator = true;
         continue;
       }
-      if (enabledNodeMap.has(lower)) {
-        const realId = enabledNodeMap.get(lower);
+      if (aliasToNodeId.has(lower)) {
+        const realId = aliasToNodeId.get(lower);
         if (!seenNodes.has(realId)) {
           seenNodes.add(realId);
           mentionedNodeIds.push(realId);
@@ -1636,6 +1721,7 @@ export class HubEngine extends EventEmitter {
     targetNodeId = null,
     targetModel,
     orchestratorRole = null,
+    cwdOverride = null,
     message,
     batchId,
     sandboxOverride = null,
@@ -1648,7 +1734,7 @@ export class HubEngine extends EventEmitter {
   }) {
     const execNodeId = targetNodeId || ch.nodeId;
     const nodeCfg = this.config.nodes[execNodeId];
-    const execCwd = execNodeId === ch.nodeId ? ch.cwd : nodeCfg?.defaultCwd || ch.cwd;
+    const execCwd = cwdOverride || (execNodeId === ch.nodeId ? ch.cwd : nodeCfg?.defaultCwd || ch.cwd);
     const turnKey = this._turnKey(ch.id, targetModel, execNodeId);
     const threadStoreKey = this._threadStoreKey(ch, targetModel, execNodeId);
     const effectiveSandbox = sandboxOverride || ch.sandbox;
@@ -1978,6 +2064,7 @@ export class HubEngine extends EventEmitter {
     targetNodeId = null,
     targetModel,
     orchestratorRole = null,
+    cwdOverride = null,
     message,
     batchId,
     wait,
@@ -1991,7 +2078,7 @@ export class HubEngine extends EventEmitter {
   }) {
     const execNodeId = targetNodeId || ch.nodeId;
     const nodeCfg = this.config.nodes[execNodeId];
-    const execCwd = execNodeId === ch.nodeId ? ch.cwd : nodeCfg?.defaultCwd || ch.cwd;
+    const execCwd = cwdOverride || (execNodeId === ch.nodeId ? ch.cwd : nodeCfg?.defaultCwd || ch.cwd);
     const turnKey = this._turnKey(ch.id, targetModel, execNodeId);
     const threadStoreKey = this._threadStoreKey(ch, targetModel, execNodeId);
     const effectiveSandbox = sandboxOverride || ch.sandbox;
@@ -2482,15 +2569,16 @@ export class HubEngine extends EventEmitter {
 
     const effectiveTargets = activeMode === 'goal' ? [targetModels[0]] : targetModels;
 
-    // Build concrete execution plan: array of { nodeId, model, orchestratorRole }
+    // Build concrete execution plan: array of { nodeId, model, orchestratorRole, cwd }
     const executionPlan = [];
     const seenPlanKeys = new Set();
-    const pushTarget = (tNodeId, tModel, orchestratorRole = null) => {
+    const participantMap = new Map((ch.participants || []).map((p) => [p.nodeId, p]));
+    const pushTarget = (tNodeId, tModel, orchestratorRole = null, tCwd = null) => {
       const cleanModel = normalizeModelId(tModel);
       const k = `${tNodeId}::${cleanModel}`;
       if (seenPlanKeys.has(k)) return;
       seenPlanKeys.add(k);
-      executionPlan.push({ nodeId: tNodeId, model: cleanModel, orchestratorRole });
+      executionPlan.push({ nodeId: tNodeId, model: cleanModel, orchestratorRole, cwd: tCwd || null });
     };
 
     const isOrchestratorRequested = targetRole === 'orchestrator' || mentions.hasOrchestrator;
@@ -2504,17 +2592,26 @@ export class HubEngine extends EventEmitter {
         pushTarget(ch.orchestrator.nodeId, ch.orchestrator.model, ch.orchestrator);
       }
       if (mentions.hasAll) {
-        const enabledIds = Object.values(this.config.nodes || {})
-          .filter((n) => n.enabled)
-          .map((n) => n.id);
-        for (const nId of enabledIds) {
-          const m = explicitModels ? targetModels[0] : ch.model || this.config.defaults.model;
-          pushTarget(nId, m, null);
+        const invitedEnabled = (ch.participants || []).filter((p) => this.config.nodes?.[p.nodeId]?.enabled);
+        if (invitedEnabled.length > 0) {
+          for (const p of invitedEnabled) {
+            const m = explicitModels ? targetModels[0] : p.model || ch.model || this.config.defaults.model;
+            pushTarget(p.nodeId, m, null, p.cwd || null);
+          }
+        } else {
+          const enabledIds = Object.values(this.config.nodes || {})
+            .filter((n) => n.enabled)
+            .map((n) => n.id);
+          for (const nId of enabledIds) {
+            const m = explicitModels ? targetModels[0] : ch.model || this.config.defaults.model;
+            pushTarget(nId, m, null);
+          }
         }
       } else if (mentions.mentionedNodeIds.length > 0) {
         for (const nId of mentions.mentionedNodeIds) {
-          const m = explicitModels ? targetModels[0] : ch.model || this.config.defaults.model;
-          pushTarget(nId, m, null);
+          const p = participantMap.get(nId);
+          const m = explicitModels ? targetModels[0] : p?.model || ch.model || this.config.defaults.model;
+          pushTarget(nId, m, null, p?.cwd || null);
         }
       }
     } else if (mentions.mentionedModels.length > 0 && ch.triggerMode === 'mention') {
@@ -2697,7 +2794,7 @@ export class HubEngine extends EventEmitter {
     const replies = await Promise.all(
       executionPlan.map((planTarget, idx) => {
         const freshCh = this.store.getChannel(ch.id);
-        const { nodeId: targetNodeId, model: targetModel, orchestratorRole } = planTarget;
+        const { nodeId: targetNodeId, model: targetModel, orchestratorRole, cwd: targetCwd } = planTarget;
         const catalog = this.getModelCatalog(targetNodeId);
         let modelPrompt = promptBody;
         if (resolvedSkill) {
@@ -2736,6 +2833,7 @@ export class HubEngine extends EventEmitter {
             targetNodeId,
             targetModel,
             orchestratorRole,
+            cwdOverride: targetCwd || null,
             message: effectivePrompt,
             batchId,
             wait,
@@ -2754,6 +2852,7 @@ export class HubEngine extends EventEmitter {
           targetNodeId,
           targetModel,
           orchestratorRole,
+          cwdOverride: targetCwd || null,
           message: effectivePrompt,
           batchId,
           wait,

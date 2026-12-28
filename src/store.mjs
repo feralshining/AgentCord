@@ -160,6 +160,30 @@ export function normalizeOrchestrator(value) {
   return out;
 }
 
+export function normalizeParticipants(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const nodeId = String(item.nodeId || '').trim();
+    if (!nodeId || seen.has(nodeId)) continue;
+    seen.add(nodeId);
+    const entry = { nodeId };
+    if (item.model !== undefined && item.model !== null && String(item.model).trim()) {
+      entry.model = String(item.model).trim();
+    }
+    if (item.cwd !== undefined && item.cwd !== null && String(item.cwd).trim()) {
+      entry.cwd = String(item.cwd).trim();
+    }
+    if (Number.isFinite(Number(item.addedAt)) && Number(item.addedAt) > 0) {
+      entry.addedAt = Math.trunc(Number(item.addedAt));
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
 export class CordStore {
   constructor(dbPath = DB_PATH) {
     ensureDataDir();
@@ -267,6 +291,7 @@ export class CordStore {
     this._ensureColumn('channels', 'pending_handoffs_json', "TEXT NOT NULL DEFAULT '[]'");
     this._ensureColumn('channels', 'trigger_mode', "TEXT NOT NULL DEFAULT 'always'");
     this._ensureColumn('channels', 'orchestrator_json', 'TEXT');
+    this._ensureColumn('channels', 'participants_json', "TEXT NOT NULL DEFAULT '[]'");
     this._ensureColumn('messages', 'model', 'TEXT');
     this._ensureColumn('messages', 'service_tier', 'TEXT');
     this._ensureColumn('messages', 'batch_id', 'TEXT');
@@ -380,6 +405,15 @@ export class CordStore {
       }
     }
 
+    let participants = [];
+    if (row.participants_json) {
+      try {
+        participants = normalizeParticipants(JSON.parse(row.participants_json));
+      } catch {
+        participants = [];
+      }
+    }
+
     return {
       id: row.id,
       slug: row.slug,
@@ -396,6 +430,7 @@ export class CordStore {
       groupSync: row.group_sync !== 0,
       triggerMode: normalizeTriggerMode(row.trigger_mode),
       orchestrator,
+      participants,
       pendingHandoffs,
       sandbox: row.sandbox,
       approvalPolicy: row.approval_policy,
@@ -526,6 +561,7 @@ export class CordStore {
     groupSync = true,
     triggerMode = 'always',
     orchestrator = null,
+    participants = [],
     sandbox,
     approvalPolicy,
     topic = '',
@@ -544,12 +580,13 @@ export class CordStore {
     const normalizedTier = normalizeServiceTier(serviceTier);
     const normalizedTrigger = normalizeTriggerMode(triggerMode);
     const normalizedOrch = normalizeOrchestrator(orchestrator);
+    const normalizedParticipants = normalizeParticipants(participants);
     this.db
       .prepare(
         `
         INSERT INTO channels (
-          id, slug, name, node_id, cwd, model, models_json, model_threads_json, model_seen_seq_json, effort, service_tier, auto_goal, group_sync, trigger_mode, orchestrator_json, sandbox, approval_policy, thread_id, topic, archived, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)
+          id, slug, name, node_id, cwd, model, models_json, model_threads_json, model_seen_seq_json, effort, service_tier, auto_goal, group_sync, trigger_mode, orchestrator_json, participants_json, sandbox, approval_policy, thread_id, topic, archived, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)
       `
       )
       .run(
@@ -566,6 +603,7 @@ export class CordStore {
         groupSync === false ? 0 : 1,
         normalizedTrigger,
         normalizedOrch ? JSON.stringify(normalizedOrch) : null,
+        JSON.stringify(normalizedParticipants),
         sandbox,
         approvalPolicy,
         topic,
@@ -608,6 +646,8 @@ export class CordStore {
 
     const nextOrchestrator =
       patch.orchestrator !== undefined ? normalizeOrchestrator(patch.orchestrator) : current.orchestrator;
+    const nextParticipants =
+      patch.participants !== undefined ? normalizeParticipants(patch.participants) : current.participants || [];
 
     const next = {
       name: patch.name !== undefined ? String(patch.name).trim() || current.name : current.name,
@@ -631,6 +671,7 @@ export class CordStore {
           ? normalizeTriggerMode(patch.triggerMode, current.triggerMode)
           : current.triggerMode,
       orchestratorJson: nextOrchestrator ? JSON.stringify(nextOrchestrator) : null,
+      participantsJson: JSON.stringify(nextParticipants),
       sandbox: patch.sandbox !== undefined ? patch.sandbox : current.sandbox,
       approvalPolicy: patch.approvalPolicy !== undefined ? patch.approvalPolicy : current.approvalPolicy,
       threadId: primaryThreadId,
@@ -643,7 +684,7 @@ export class CordStore {
         `
         UPDATE channels
         SET name = ?, node_id = ?, cwd = ?, model = ?, models_json = ?, model_threads_json = ?, model_seen_seq_json = ?,
-            effort = ?, service_tier = ?, auto_goal = ?, group_sync = ?, trigger_mode = ?, orchestrator_json = ?, sandbox = ?, approval_policy = ?, thread_id = ?, topic = ?, archived = ?, updated_at = ?
+            effort = ?, service_tier = ?, auto_goal = ?, group_sync = ?, trigger_mode = ?, orchestrator_json = ?, participants_json = ?, sandbox = ?, approval_policy = ?, thread_id = ?, topic = ?, archived = ?, updated_at = ?
         WHERE id = ?
       `
       )
@@ -661,6 +702,7 @@ export class CordStore {
         next.groupSync,
         next.triggerMode,
         next.orchestratorJson,
+        next.participantsJson,
         next.sandbox,
         next.approvalPolicy,
         next.threadId,
