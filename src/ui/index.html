@@ -428,28 +428,42 @@
                   <div id="ins-mode-desc" class="ins-mode-desc"></div>
                 </div>
 
-                <!-- 2A. Single-PC Target & CWD (ONLY shown in 1:1 Single-PC mode) -->
+                <!-- 2A. Single-PC Quick Controls (ONLY shown in 1:1 Single-PC mode) -->
                 <div id="ins-single-pc-card" class="ins-card">
-                  <div class="ins-card-title">2. 연결 PC · 작업 경로</div>
+                  <div class="inspector-head-row">
+                    <span class="ins-card-title">2. 모델 · 실행 설정</span>
+                    <button type="button" id="btn-ins-edit-models" class="link-btn">모델 선택</button>
+                  </div>
+                  <div id="ins-models-box" class="ins-models-box"></div>
+                  <div class="field-row">
+                    <label class="field">
+                      <span>Effort</span>
+                      <select id="ins-effort">
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="xhigh">xhigh</option>
+                        <option value="max">max</option>
+                        <option value="ultra">ultra</option>
+                        <option value="persistent">persistent</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>승인 정책</span>
+                      <select id="ins-approval">
+                        <option value="on-request">필요 시 승인</option>
+                        <option value="never">자동 승인</option>
+                        <option value="untrusted">미신뢰만 승인</option>
+                      </select>
+                    </label>
+                  </div>
                   <label class="field">
-                    <span>PC 선택</span>
-                    <select id="ins-node">
-                      <option value="mac">MAC — macOS</option>
-                      <option value="win">WIN — Windows</option>
-                      <option value="linux">LNX — Linux</option>
+                    <span>Codex Fast 모드</span>
+                    <select id="ins-fast">
+                      <option value="default">표준 속도 (OFF)</option>
+                      <option value="fast">⏩ Fast 모드 (ON · 1.5–2x)</option>
                     </select>
                   </label>
-                  <label class="field">
-                    <span>작업 경로 (cwd)</span>
-                    <input id="ins-cwd" type="text" placeholder="/path/to/project" />
-                  </label>
-                  <div class="field">
-                    <div class="inspector-head-row" style="margin-bottom:2px">
-                      <span>활성 모델</span>
-                      <button type="button" id="btn-ins-edit-models" class="link-btn">모델 선택</button>
-                    </div>
-                    <div id="ins-models-box" class="ins-models-box"></div>
-                  </div>
                 </div>
 
                 <!-- 2B. Orchestrator Designation (ONLY shown in Multi-PC Group Chat mode) -->
@@ -481,38 +495,21 @@
                   </div>
                 </div>
 
-                <!-- 3. Advanced Execution Options -->
+                <!-- 3. Advanced Options (Collapsed by default) -->
                 <details class="ins-card ins-fold">
-                  <summary class="ins-card-title ins-fold-summary">3. 실행 · 고급 옵션 (Effort · 승인 · Fast)</summary>
+                  <summary class="ins-card-title ins-fold-summary">3. 고급 설정 (경로 · PC 변경 · 자동화)</summary>
                   <div class="ins-fold-body">
-                    <div class="field-row">
-                      <label class="field">
-                        <span>Effort</span>
-                        <select id="ins-effort">
-                          <option value="low">low</option>
-                          <option value="medium">medium</option>
-                          <option value="high">high</option>
-                          <option value="xhigh">xhigh</option>
-                          <option value="max">max</option>
-                          <option value="ultra">ultra</option>
-                          <option value="persistent">persistent</option>
-                        </select>
-                      </label>
-                      <label class="field">
-                        <span>승인 정책</span>
-                        <select id="ins-approval">
-                          <option value="on-request">필요 시 승인</option>
-                          <option value="never">자동 승인</option>
-                          <option value="untrusted">미신뢰만 승인</option>
-                        </select>
-                      </label>
-                    </div>
                     <label class="field">
-                      <span>Codex Fast 모드</span>
-                      <select id="ins-fast">
-                        <option value="default">표준 속도 (OFF)</option>
-                        <option value="fast">⏩ Fast 모드 (ON · 1.5–2x)</option>
+                      <span>대상 PC 변경</span>
+                      <select id="ins-node">
+                        <option value="mac">MAC — macOS</option>
+                        <option value="win">WIN — Windows</option>
+                        <option value="linux">LNX — Linux</option>
                       </select>
+                    </label>
+                    <label class="field">
+                      <span>작업 경로 (cwd)</span>
+                      <input id="ins-cwd" type="text" placeholder="/path/to/project" />
                     </label>
                     <label class="field">
                       <span>오토 GOAL (자율 완료 루프)</span>
