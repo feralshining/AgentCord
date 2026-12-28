@@ -907,6 +907,41 @@ test('2-6. Scoped invites, WS isolation, cross-node parallel @nodeId, orchestrat
   assert.ok(keysAfterReset.some((k) => k.startsWith('win-a::')), 'win-a thread must remain after resetting win-b only');
   assert.ok(!keysAfterReset.some((k) => k.startsWith('win-b::')), 'win-b thread must be cleared after scoped reset');
 
+  // Cross-node AGY fallback: channel hosted on win-a (agy offline) requesting an agy:* model auto-routes to online AGY node (mac)
+  const winAAgy = hub.engine.agyNodes.get('win-a');
+  const prevWinAAgyStatus = winAAgy.status;
+  winAAgy.status = 'offline';
+  try {
+    const agyFallbackChRes = await fetch(`${base}/api/channels`, {
+      method: 'POST',
+      headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'win-with-agy-fallback',
+        nodeId: 'win-a',
+        model: 'gpt-5.3-codex',
+        models: ['gpt-5.3-codex', 'agy:gemini-2.5-pro'],
+        triggerMode: 'always',
+      }),
+    });
+    assert.equal(agyFallbackChRes.status, 201);
+    const agyFallbackCh = (await agyFallbackChRes.json()).channel;
+    const agyFallbackSend = await fetch(`${base}/api/channels/${agyFallbackCh.id}/send`, {
+      method: 'POST',
+      headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'cross-node duo test', wait: true }),
+    });
+    assert.equal(agyFallbackSend.status, 200);
+    const agyFallbackData = await agyFallbackSend.json();
+    assert.equal(agyFallbackData.status, 'completed');
+    assert.equal(agyFallbackData.replies.length, 2);
+    const codexReply = agyFallbackData.replies.find((r) => r.model === 'gpt-5.3-codex');
+    const agyReply = agyFallbackData.replies.find((r) => r.model === 'agy:gemini-2.5-pro');
+    assert.equal(codexReply?.nodeId, 'win-a');
+    assert.equal(agyReply?.nodeId, 'mac', 'agy model on non-agy node must auto-route to online AGY node (mac)');
+  } finally {
+    winAAgy.status = prevWinAAgyStatus;
+  }
+
   // Kick win-b from room-alpha
   const kickRes = await fetch(`${base}/api/channels/${roomAlpha.id}/participants/win-b`, {
     method: 'DELETE',

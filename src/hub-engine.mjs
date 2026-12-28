@@ -1325,6 +1325,45 @@ export class HubEngine extends EventEmitter {
     return this._enrichChannel(this.store.getChannel(ch.id));
   }
 
+  _findFallbackAgyNodeId(ch, preferredModel = null) {
+    const participants = Array.isArray(ch?.participants) ? ch.participants : [];
+    const normModel = preferredModel ? normalizeModelId(preferredModel) : null;
+    if (normModel) {
+      const exactPart = participants.find(
+        (p) =>
+          p.model === normModel &&
+          this.config.nodes?.[p.nodeId]?.enabled &&
+          this.agyNodes.get(p.nodeId)?.status === 'online'
+      );
+      if (exactPart) return exactPart.nodeId;
+    }
+    const anyOnlinePart = participants.find(
+      (p) => this.config.nodes?.[p.nodeId]?.enabled && this.agyNodes.get(p.nodeId)?.status === 'online'
+    );
+    if (anyOnlinePart) return anyOnlinePart.nodeId;
+    for (const [nid, agyClient] of this.agyNodes.entries()) {
+      if (this.config.nodes?.[nid]?.enabled && agyClient?.status === 'online') return nid;
+    }
+    return null;
+  }
+
+  _resolveAgyTarget(preferredNodeId, model, ch) {
+    const cleanModel = normalizeModelId(model);
+    if (!isAgyModelId(cleanModel)) return { nodeId: preferredNodeId, cwd: null, effort: null };
+    const preferredAgy = this.agyNodes.get(preferredNodeId);
+    if (preferredAgy?.status === 'online') {
+      return { nodeId: preferredNodeId, cwd: null, effort: null };
+    }
+    const fallbackNodeId = this._findFallbackAgyNodeId(ch, cleanModel);
+    if (!fallbackNodeId) return { nodeId: preferredNodeId, cwd: null, effort: null };
+    const part = (ch?.participants || []).find((p) => p.nodeId === fallbackNodeId);
+    return {
+      nodeId: fallbackNodeId,
+      cwd: part?.cwd || null,
+      effort: part?.effort || null,
+    };
+  }
+
   _parseMessageMentions(text, ch) {
     const raw = String(text || '');
     const enabledNodes = Object.values(this.config.nodes || {}).filter((n) => n.enabled);
@@ -1354,8 +1393,19 @@ export class HubEngine extends EventEmitter {
     for (const m of ch?.models || []) {
       knownModels.set(String(m).toLowerCase(), m);
     }
+    for (const p of ch?.participants || []) {
+      if (p?.model) knownModels.set(String(p.model).toLowerCase(), p.model);
+    }
     for (const entry of this.getModelCatalog(ch?.nodeId || null)) {
       if (entry?.id) knownModels.set(String(entry.id).toLowerCase(), entry.id);
+    }
+    const fallbackAgyNodeId = this._findFallbackAgyNodeId(ch);
+    if (fallbackAgyNodeId && fallbackAgyNodeId !== ch?.nodeId) {
+      for (const entry of this.getModelCatalog(fallbackAgyNodeId)) {
+        if (entry?.id && isAgyModelId(entry.id)) {
+          knownModels.set(String(entry.id).toLowerCase(), entry.id);
+        }
+      }
     }
 
     const mentionedNodeIds = [];
@@ -2602,23 +2652,41 @@ export class HubEngine extends EventEmitter {
     const executionPlan = [];
     const seenPlanKeys = new Set();
     const participantMap = new Map((ch.participants || []).map((p) => [p.nodeId, p]));
-    const pushTarget = (tNodeId, tModel, orchestratorRole = null, tCwd = null, tEffort = null) => {
+    const pushTarget = (
+      tNodeId,
+      tModel,
+      orchestratorRole = null,
+      tCwd = null,
+      tEffort = null,
+      { allowProviderFallback = false } = {}
+    ) => {
       const cleanModel = normalizeModelId(tModel);
-      const k = `${tNodeId}::${cleanModel}`;
+      let finalNodeId = tNodeId;
+      let finalCwd = tCwd || null;
+      let finalEffort = tEffort || null;
+      if (allowProviderFallback && isAgyModelId(cleanModel)) {
+        const resolved = this._resolveAgyTarget(tNodeId, cleanModel, ch);
+        if (resolved.nodeId !== tNodeId) {
+          finalNodeId = resolved.nodeId;
+          finalCwd = finalCwd || resolved.cwd;
+          finalEffort = finalEffort || resolved.effort;
+        }
+      }
+      const k = `${finalNodeId}::${cleanModel}`;
       if (seenPlanKeys.has(k)) return;
       seenPlanKeys.add(k);
       executionPlan.push({
-        nodeId: tNodeId,
+        nodeId: finalNodeId,
         model: cleanModel,
         orchestratorRole,
-        cwd: tCwd || null,
-        effort: tEffort || null,
+        cwd: finalCwd,
+        effort: finalEffort,
       });
     };
 
     const isOrchestratorRequested = targetRole === 'orchestrator' || mentions.hasOrchestrator;
     if (activeMode === 'goal' || activeMode === 'relay') {
-      for (const m of effectiveTargets) pushTarget(ch.nodeId, m, null);
+      for (const m of effectiveTargets) pushTarget(ch.nodeId, m, null, null, null, { allowProviderFallback: true });
     } else if (isOrchestratorRequested || mentions.hasAll || mentions.mentionedNodeIds.length > 0) {
       if (isOrchestratorRequested) {
         if (!ch.orchestrator) {
@@ -2657,7 +2725,7 @@ export class HubEngine extends EventEmitter {
         }
       }
     } else if (mentions.mentionedModels.length > 0 && ch.triggerMode === 'mention') {
-      for (const m of mentions.mentionedModels) pushTarget(ch.nodeId, m, null);
+      for (const m of mentions.mentionedModels) pushTarget(ch.nodeId, m, null, null, null, { allowProviderFallback: true });
     } else if (
       ch.orchestrator &&
       ch.orchestrator.autoRoute !== false &&
@@ -2673,7 +2741,7 @@ export class HubEngine extends EventEmitter {
         ch.orchestrator.effort || orchParticipant?.effort || null
       );
     } else {
-      for (const m of effectiveTargets) pushTarget(ch.nodeId, m, null);
+      for (const m of effectiveTargets) pushTarget(ch.nodeId, m, null, null, null, { allowProviderFallback: true });
     }
 
     const busyTargets = executionPlan.filter((t) => this.activeTurns.has(this._turnKey(ch.id, t.model, t.nodeId)));
@@ -2728,7 +2796,12 @@ export class HubEngine extends EventEmitter {
     await Promise.all([...readinessChecks.values()].map((fn) => fn()));
 
     const primaryCodexClient = this.nodes.get(ch.nodeId);
-    const primaryAgyClient = this.agyNodes.get(ch.nodeId);
+    const localAgyClient = this.agyNodes.get(ch.nodeId);
+    const fallbackAgyId = localAgyClient?.status === 'online' ? null : this._findFallbackAgyNodeId(ch);
+    const primaryAgyClient =
+      localAgyClient?.status === 'online'
+        ? localAgyClient
+        : (fallbackAgyId ? this.agyNodes.get(fallbackAgyId) : localAgyClient);
 
     // Snapshot prior channel messages BEFORE appending promptMsg so any model starting a
     // brand-new thread (e.g. model switch mid-channel) inherits channel continuity!

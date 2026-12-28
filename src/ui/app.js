@@ -1923,10 +1923,27 @@ function applyIdentityUi() {
   if (uploadInput) uploadInput.disabled = isViewer;
 }
 
-function resolvePresetModels(nodeId, preset) {
+function findFallbackAgyNode(ch = null) {
+  const participants = Array.isArray(ch?.participants) ? ch.participants : [];
+  for (const p of participants) {
+    const n = getNode(p.nodeId);
+    if (n && n.enabled !== false && n.agyStatus === 'online' && (n.agyModelsCount || 0) > 0) return n;
+  }
+  return (
+    state.nodes.find((n) => n.enabled !== false && n.agyStatus === 'online' && (n.agyModelsCount || 0) > 0) || null
+  );
+}
+
+function resolvePresetModels(nodeId, preset, ch = null) {
   const catalog = getCatalogForNode(nodeId);
   const codexMods = catalog.filter((m) => m.provider !== 'antigravity');
-  const agyMods = catalog.filter((m) => m.provider === 'antigravity');
+  let agyMods = catalog.filter((m) => m.provider === 'antigravity');
+  if (agyMods.length === 0) {
+    const fbAgy = findFallbackAgyNode(ch || getActiveChannel());
+    if (fbAgy) {
+      agyMods = getCatalogForNode(fbAgy.id).filter((m) => m.provider === 'antigravity');
+    }
+  }
   const geminiMods = agyMods.filter((m) => m.family === 'gemini' || String(m.id).toLowerCase().includes('gemini'));
   const claudeMods = agyMods.filter((m) => m.family === 'claude' || String(m.id).toLowerCase().includes('claude'));
 
@@ -2147,10 +2164,23 @@ function renderModelPopover() {
 
   const selected = getChannelModels(ch);
   const selectedSet = new Set(selected);
-  const catalog = getCatalogForNode(ch.nodeId);
+  const rawCatalog = getCatalogForNode(ch.nodeId);
+  const hasLocalAgy = rawCatalog.some((m) => m.provider === 'antigravity');
+  const fbAgyNode = hasLocalAgy ? null : findFallbackAgyNode(ch);
+  const delegatedAgyModels = fbAgyNode
+    ? getCatalogForNode(fbAgyNode.id)
+        .filter((m) => m.provider === 'antigravity')
+        .map((m) => ({ ...m, _viaNodeShort: nodeIdentityInfo(fbAgyNode).short || fbAgyNode.id.toUpperCase() }))
+    : [];
+  const catalog = [...rawCatalog, ...delegatedAgyModels];
   const extraModels = selected
     .filter((id) => !catalog.some((m) => m.id === id))
-    .map((id) => ({ id, displayName: id.replace(/^agy:/i, ''), provider: isAgyModel(id) ? 'antigravity' : 'codex' }));
+    .map((id) => ({
+      id,
+      displayName: id.replace(/^agy:/i, ''),
+      provider: isAgyModel(id) ? 'antigravity' : 'codex',
+      ...(isAgyModel(id) && fbAgyNode ? { _viaNodeShort: nodeIdentityInfo(fbAgyNode).short || fbAgyNode.id.toUpperCase() } : {}),
+    }));
   const allModels = [...catalog, ...extraModels];
 
   const codexCount = allModels.filter((m) => m.provider !== 'antigravity').length;
@@ -2203,6 +2233,7 @@ function renderModelPopover() {
             <div class="model-opt-top">
               <span class="model-opt-name">${esc(m.displayName || m.id)}</span>
               <span class="role-tag ${isAgy ? 'tag-provider-agy' : 'tag-provider-codex'}">${isAgy ? 'AGY' : 'CODEX'}</span>
+              ${m._viaNodeShort ? `<span class="role-tag tag-member">via ${esc(m._viaNodeShort)}</span>` : ''}
               ${m.isDefault ? '<span class="role-tag tag-codex">DEFAULT</span>' : ''}
               ${m.hidden ? '<span class="role-tag tag-interrupted">HIDDEN</span>' : ''}
             </div>
@@ -7104,7 +7135,7 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       const ch = getActiveChannel();
       if (!ch) return;
-      setChannelModels(ch, resolvePresetModels(ch.nodeId, btn.dataset.preset));
+      setChannelModels(ch, resolvePresetModels(ch.nodeId, btn.dataset.preset, ch));
     });
   });
 
@@ -9157,7 +9188,11 @@ function targets(text) {
   const plain = text.replace(/(`{3,})[\s\S]*?\1|`[^`\n]*`|^>.*$/gm, '');
   for (const [, name] of plain.matchAll(/(?:^|\s)@([\w:.-]+)/g)) {
     const key = name.replace(/\.$/, '').toLowerCase();
-    if (key === 'all') return getChannelModels(getActiveChannel());
+    if (key === 'all') {
+      const activeCh = getActiveChannel();
+      if (activeCh?.triggerMode === 'mention' || (activeCh?.participants || []).length > 0) return [];
+      return getChannelModels(activeCh);
+    }
     const id =
       ids.find((v) => v.toLowerCase() === key) || ids.find((v) => v.replace(/^agy:/, '').toLowerCase() === key);
     if (id) result.add(id);
