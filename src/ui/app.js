@@ -1585,24 +1585,11 @@ function syncInspectorModeUi(mode) {
   const desc = $('ins-mode-desc');
   if (desc) {
     desc.textContent = isMention
-      ? '그냥 입력하면 일반 채팅이고, @노드 또는 @orchestrator 멘션 시에만 해당 PC가 동시 응답합니다.'
-      : '모든 입력이 아래 실행 대상 PC의 활성 모델로 바로 전송되는 1:1 작업방입니다.';
+      ? '여러 PC를 @멘션이나 설계자(@orchestrator)로 호출하는 단톡방입니다. 일반 입력은 채팅으로만 남습니다.'
+      : '선택한 PC 1대와 바로 1:1로 작업하는 채널입니다.';
   }
-  const fold = $('ins-primary-node-fold');
-  const summary = $('ins-primary-node-summary');
-  const nodeLbl = $('ins-node-label');
-  if (summary) {
-    summary.textContent = isMention
-      ? '3. 기본 폴백 PC · 경로 (단톡방은 @멘션 우선)'
-      : '3. 실행 대상 PC · 작업 경로';
-  }
-  if (nodeLbl) {
-    nodeLbl.textContent = isMention ? '기본 폴백 PC (노드 미지정 시)' : '실행 대상 PC';
-  }
-  if (fold && fold.dataset.lastMode !== (isMention ? 'mention' : 'always')) {
-    fold.dataset.lastMode = isMention ? 'mention' : 'always';
-    fold.open = !isMention;
-  }
+  $('ins-single-pc-card')?.classList.toggle('hidden', isMention);
+  $('ins-orch-card')?.classList.toggle('hidden', !isMention);
 }
 
 function populateOrchestratorModels(nodeId, selectedModel = null) {
@@ -4228,7 +4215,7 @@ function renderMemberSidebar() {
   const orchSec = $('sec-sidebar-orch');
   const orchListEl = $('member-channel-orch');
   if (orchSec && orchListEl) {
-    const hasOrch = Boolean(ch?.orchestrator && ch.orchestrator.model);
+    const hasOrch = Boolean(ch?.triggerMode === 'mention' && ch?.orchestrator && ch.orchestrator.model);
     orchSec.classList.toggle('hidden', !hasOrch);
     if (hasOrch) {
       const oInfo = nodeIdentityInfo(ch.orchestrator.nodeId);
@@ -7284,6 +7271,7 @@ function bindEvents() {
     const ch = getActiveChannel();
     if (!ch) return;
     try {
+      const nextTriggerMode = $('ins-trigger-mode')?.value === 'mention' ? 'mention' : 'always';
       const res = await api(`/api/channels/${encodeURIComponent(ch.id)}`, {
         method: 'PATCH',
         body: {
@@ -7293,8 +7281,8 @@ function bindEvents() {
           serviceTier: $('ins-fast')?.value || 'default',
           autoGoal: $('ins-auto-goal')?.value === 'on',
           groupSync: $('ins-group-sync')?.value !== 'off',
-          triggerMode: $('ins-trigger-mode')?.value === 'mention' ? 'mention' : 'always',
-          orchestrator: buildOrchestratorPayloadFromInspector(),
+          triggerMode: nextTriggerMode,
+          orchestrator: nextTriggerMode === 'mention' ? buildOrchestratorPayloadFromInspector() : null,
           approvalPolicy: $('ins-approval').value,
           topic: $('ins-topic').value.trim(),
         },

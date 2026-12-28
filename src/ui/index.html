@@ -428,8 +428,32 @@
                   <div id="ins-mode-desc" class="ins-mode-desc"></div>
                 </div>
 
-                <!-- 2. Orchestrator Designation -->
-                <div class="ins-orch-box">
+                <!-- 2A. Single-PC Target & CWD (ONLY shown in 1:1 Single-PC mode) -->
+                <div id="ins-single-pc-card" class="ins-card">
+                  <div class="ins-card-title">2. 연결 PC · 작업 경로</div>
+                  <label class="field">
+                    <span>PC 선택</span>
+                    <select id="ins-node">
+                      <option value="mac">MAC — macOS</option>
+                      <option value="win">WIN — Windows</option>
+                      <option value="linux">LNX — Linux</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>작업 경로 (cwd)</span>
+                    <input id="ins-cwd" type="text" placeholder="/path/to/project" />
+                  </label>
+                  <div class="field">
+                    <div class="inspector-head-row" style="margin-bottom:2px">
+                      <span>활성 모델</span>
+                      <button type="button" id="btn-ins-edit-models" class="link-btn">모델 선택</button>
+                    </div>
+                    <div id="ins-models-box" class="ins-models-box"></div>
+                  </div>
+                </div>
+
+                <!-- 2B. Orchestrator Designation (ONLY shown in Multi-PC Group Chat mode) -->
+                <div id="ins-orch-card" class="ins-orch-box hidden">
                   <div class="ins-orch-head">
                     <span>2. 🧭 설계자 (Orchestrator)</span>
                     <button type="button" id="btn-ins-orch-clear" class="link-btn hidden">해제</button>
@@ -457,35 +481,9 @@
                   </div>
                 </div>
 
-                <!-- 3. Primary / Fallback Node & CWD (collapses cleanly in multi-PC mention rooms) -->
-                <details id="ins-primary-node-fold" class="ins-card ins-fold" open>
-                  <summary id="ins-primary-node-summary" class="ins-card-title ins-fold-summary">3. 실행 대상 PC · 작업 경로</summary>
-                  <div class="ins-fold-body">
-                    <label class="field">
-                      <span id="ins-node-label">대상 노드</span>
-                      <select id="ins-node">
-                        <option value="mac">MAC — macOS</option>
-                        <option value="win">WIN — Windows</option>
-                        <option value="linux">LNX — Linux</option>
-                      </select>
-                    </label>
-                    <label class="field">
-                      <span>기본 작업 경로 (cwd)</span>
-                      <input id="ins-cwd" type="text" placeholder="/path/to/project" />
-                    </label>
-                    <div class="field">
-                      <div class="inspector-head-row" style="margin-bottom:2px">
-                        <span>기본 활성 모델</span>
-                        <button type="button" id="btn-ins-edit-models" class="link-btn">모델 선택</button>
-                      </div>
-                      <div id="ins-models-box" class="ins-models-box"></div>
-                    </div>
-                  </div>
-                </details>
-
-                <!-- 4. Advanced Execution Options -->
+                <!-- 3. Advanced Execution Options -->
                 <details class="ins-card ins-fold">
-                  <summary class="ins-card-title ins-fold-summary">4. 실행 · 고급 옵션 (Effort · 승인 · Fast)</summary>
+                  <summary class="ins-card-title ins-fold-summary">3. 실행 · 고급 옵션 (Effort · 승인 · Fast)</summary>
                   <div class="ins-fold-body">
                     <div class="field-row">
                       <label class="field">
