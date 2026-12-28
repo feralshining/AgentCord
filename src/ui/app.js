@@ -1,5 +1,6 @@
 const state = {
   wsConnected: false,
+  me: null,
   config: null,
   nodes: [],
   channels: [],
@@ -485,6 +486,21 @@ function stripMediaDelimiters(str) {
 
 function extractMediaBaseName(rawTarget) {
   let s = stripMediaDelimiters(rawTarget);
+  if (/^\/api\/channels\/[^/]+\/media\?/.test(s)) {
+    const rawName = extractMediaBaseName(new URL(s, location.origin).searchParams.get('path') || s);
+    return {
+      kind: 'channel',
+      nodeId: 'hub',
+      nodeLabel: 'HUB',
+      nodePillClass: 'node-mac',
+      src: s,
+      downloadUrl: s.includes('download=1') ? s : `${s}&download=1`,
+      rawTarget: s,
+      fileName: rawName,
+      dedupeKey: `chmedia:${s}`,
+    };
+  }
+
   if (/^https?:\/\//i.test(s)) {
     try {
       const u = new URL(s);
@@ -578,6 +594,21 @@ function parseLocalFileLinkTarget(rawTarget) {
 function resolveImageTarget(rawTarget, ctx = null, { allowRelative = false } = {}) {
   const s = stripMediaDelimiters(rawTarget);
   if (!s || /^javascript:/i.test(s) || /^data:/i.test(s) || /^vbscript:/i.test(s)) return null;
+
+  if (/^\/api\/channels\/[^/]+\/media\?/.test(s)) {
+    const rawName = extractMediaBaseName(new URL(s, location.origin).searchParams.get('path') || s);
+    return {
+      kind: 'channel',
+      nodeId: 'hub',
+      nodeLabel: 'HUB',
+      nodePillClass: 'node-mac',
+      src: s,
+      downloadUrl: s.includes('download=1') ? s : `${s}&download=1`,
+      rawTarget: s,
+      fileName: rawName,
+      dedupeKey: `chmedia:${s}`,
+    };
+  }
 
   if (/^https?:\/\//i.test(s)) {
     return {
@@ -916,6 +947,33 @@ function renderInline(line, depth = 0, ctx = null) {
             i = tok.end;
             continue;
           }
+        } else if (/^\/api\/channels\/[^/]+\/(media|files)\?/.test(tok.target)) {
+          let decodedTarget = tok.target;
+          try {
+            decodedTarget = decodeURIComponent(tok.target);
+          } catch {
+            // ignore
+          }
+          const isVideoMedia = /\/media\?/.test(tok.target) && /\.(mp4|mov|webm)(?:[&#]|$)/i.test(decodedTarget);
+          if (isVideoMedia) {
+            const dlUrl = tok.target.includes('download=1') ? tok.target : `${tok.target}&download=1`;
+            html +=
+              `<span class="md-video-card">` +
+                `<video class="md-video" controls preload="metadata" src="${esc(tok.target)}"></video>` +
+                `<span class="md-video-bar">` +
+                  `<span class="md-video-name">${renderLinkLabel(tok.label || '동영상')}</span>` +
+                  `<a class="md-img-dl-btn" href="${esc(dlUrl)}" download="${esc(tok.label || 'video')}" title="동영상 다운로드">⬇</a>` +
+                `</span>` +
+              `</span>`;
+          } else {
+            html +=
+              `<a class="file-link-chip" href="${esc(tok.target)}" download="${esc(tok.label || 'file')}" title="파일 다운로드">` +
+                `<span class="file-link-icon" aria-hidden="true">📎</span>` +
+                `<span class="file-link-text">${renderLinkLabel(tok.label || '파일 다운로드')}</span>` +
+              `</a>`;
+          }
+          i = tok.end;
+          continue;
         } else if (/^https?:\/\//i.test(tok.target)) {
           html += `<a href="${esc(tok.target)}" target="_blank" rel="noopener noreferrer" class="md-ext-link">${renderLinkLabel(tok.label)}</a>`;
           if (ctx?.collectAutoMedia && RASTER_IMAGE_EXT_RE.test(tok.target)) {
@@ -1292,10 +1350,52 @@ function getChannelModels(ch) {
   return [ch.model || state.config?.defaults?.model || 'gpt-5.3-codex'];
 }
 
-function nodeClass(nodeId) {
-  if (nodeId === 'win') return 'node-win';
-  if (nodeId === 'linux') return 'node-linux';
-  return 'node-mac';
+function resolveNodeOs(nodeOrId) {
+  if (!nodeOrId) return 'linux';
+  let rawOs = '';
+  let rawId = '';
+  if (typeof nodeOrId === 'object') {
+    rawOs = String(nodeOrId.os || '').toLowerCase();
+    rawId = String(nodeOrId.id || '').toLowerCase();
+  } else {
+    rawId = String(nodeOrId).toLowerCase();
+    const found = getNode(rawId);
+    if (found?.os) rawOs = String(found.os).toLowerCase();
+  }
+  if (rawOs === 'macos' || rawOs === 'mac' || rawOs === 'darwin' || rawOs === 'osx') return 'macos';
+  if (rawOs === 'windows' || rawOs === 'win' || rawOs === 'win32') return 'windows';
+  if (rawOs === 'linux') return 'linux';
+  if (rawId === 'mac' || rawId.startsWith('mac')) return 'macos';
+  if (rawId === 'win' || rawId.startsWith('win')) return 'windows';
+  return 'linux';
+}
+
+function nodeClass(nodeOrId) {
+  const os = resolveNodeOs(nodeOrId);
+  if (os === 'windows') return 'node-win';
+  if (os === 'macos') return 'node-mac';
+  return 'node-linux';
+}
+
+function parseNodeMetaText(rawText) {
+  const out = {};
+  for (const line of String(rawText || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim();
+    if (key && val) out[key] = val;
+  }
+  return out;
+}
+
+function formatNodeMetaText(meta) {
+  if (!meta || typeof meta !== 'object') return '';
+  return Object.entries(meta)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
 }
 
 function shortNodeTitle(n) {
@@ -1328,6 +1428,106 @@ function syncNodeSelectOptions() {
       if (prev && state.nodes.some((n) => n.id === prev)) sel.value = prev;
     }
   }
+  const orchNodeSel = $('ins-orch-node');
+  if (orchNodeSel) {
+    const orchHtml = `<option value="">지정 안 함 (해제)</option>${html}`;
+    const prev = orchNodeSel.value;
+    if (orchNodeSel.dataset.lastOpts !== orchHtml) {
+      orchNodeSel.dataset.lastOpts = orchHtml;
+      orchNodeSel.innerHTML = orchHtml;
+      if (prev && state.nodes.some((n) => n.id === prev)) orchNodeSel.value = prev;
+    }
+  }
+}
+
+function populateOrchestratorModels(nodeId, selectedModel = null) {
+  const modelSel = $('ins-orch-model');
+  if (!modelSel) return;
+  if (!nodeId) {
+    modelSel.innerHTML = '<option value="">먼저 설계자 노드를 선택하세요</option>';
+    modelSel.disabled = true;
+    return;
+  }
+  modelSel.disabled = false;
+  const catalog = getCatalogForNode(nodeId);
+  const items = catalog.length
+    ? catalog
+    : [{ id: state.config?.defaults?.model || 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex' }];
+  const hasSelected = selectedModel && items.some((m) => m.id === selectedModel);
+  const allItems = hasSelected
+    ? items
+    : selectedModel
+      ? [{ id: selectedModel, displayName: selectedModel }, ...items]
+      : items;
+  modelSel.innerHTML = allItems
+    .map((m) => `<option value="${esc(m.id)}">${esc(m.displayName || m.id)} (${esc(m.id)})</option>`)
+    .join('');
+  if (selectedModel) modelSel.value = selectedModel;
+}
+
+function applyIdentityUi() {
+  const me = state.me || {
+    authorId: 'owner',
+    authorName: 'Owner',
+    role: 'admin',
+    scope: 'hub',
+    channelId: null,
+    isAdmin: true,
+  };
+  const isAdmin = Boolean(me.isAdmin);
+  const isChannelScoped = me.scope === 'channel';
+  const isViewer = me.role === 'viewer';
+
+  document.body.classList.toggle('is-guest-session', !isAdmin);
+  document.body.classList.toggle('is-channel-scoped', isChannelScoped);
+  document.body.classList.toggle('is-viewer-role', isViewer);
+
+  const profileNameEl = $('profile-name');
+  if (profileNameEl) {
+    const badge = isAdmin ? 'YOU' : isViewer ? 'VIEWER' : 'MEMBER';
+    profileNameEl.innerHTML = `${esc(me.authorName || 'Owner')} <small>${esc(badge)}</small>`;
+  }
+  const profileSubEl = $('profile-sub');
+  if (profileSubEl && !isAdmin) {
+    profileSubEl.textContent = isViewer ? '보기 전용 초대 세션' : isChannelScoped ? '채널 초대 참여자' : '허브 초대 참여자';
+  }
+
+  const adminOnlyIds = [
+    'btn-rail-new',
+    'btn-rail-remote',
+    'btn-open-remote',
+    'btn-new-channel',
+    'btn-import-codex',
+    'btn-usage',
+    'btn-handoff',
+    'btn-share-qr',
+    'btn-reset-thread',
+    'btn-delete-channel',
+    'btn-model-picker',
+    'hdr-effort',
+    'btn-hdr-fast',
+    'hdr-sandbox',
+  ];
+  for (const id of adminOnlyIds) {
+    $(id)?.classList.toggle('hidden', !isAdmin);
+  }
+  document.querySelector('.usage-sidebar-group')?.classList.toggle('hidden', !isAdmin);
+  document.querySelector('.inspector-group')?.classList.toggle('hidden', !isAdmin);
+  if (isChannelScoped) {
+    document.querySelector('.node-rail')?.classList.add('hidden');
+  } else {
+    document.querySelector('.node-rail')?.classList.remove('hidden');
+  }
+
+  $('viewer-readonly-banner')?.classList.toggle('hidden', !isViewer);
+  const composerInput = $('composer-input');
+  const sendBtn = $('btn-send');
+  const attachBtn = $('attach');
+  const uploadInput = $('upload');
+  if (composerInput) composerInput.disabled = isViewer;
+  if (sendBtn) sendBtn.disabled = isViewer;
+  if (attachBtn) attachBtn.disabled = isViewer;
+  if (uploadInput) uploadInput.disabled = isViewer;
 }
 
 function resolvePresetModels(nodeId, preset) {
@@ -1440,7 +1640,7 @@ function renderRail() {
         <button class="rail-item ${active}" data-node-filter="${esc(n.id)}" title="${esc(n.label)} · ${esc(n.status)}${esc(latency)}">
           <span class="rail-pill"></span>
           <span class="rail-icon">
-            ${osIcon(n.id)}
+            ${osIcon(n)}
             <span class="rail-status-dot ${dotCls}"></span>
           </span>
         </button>
@@ -1729,6 +1929,17 @@ function renderHeaderAndInspector() {
   const pill = $('active-node-pill');
   pill.textContent = n?.short || ch.nodeId.toUpperCase();
   pill.className = `node-pill ${nodeClass(ch.nodeId)}`;
+  $('hdr-trigger-pill')?.classList.toggle('hidden', ch.triggerMode !== 'mention');
+  const orchPill = $('hdr-orch-pill');
+  if (orchPill) {
+    const hasOrch = Boolean(ch.orchestrator && ch.orchestrator.model);
+    orchPill.classList.toggle('hidden', !hasOrch);
+    if (hasOrch) {
+      const orchShort = ch.orchestrator.label || modelShortLabel(ch.orchestrator.model);
+      orchPill.textContent = `🧭 설계자: ${orchShort}`;
+      orchPill.title = `설계자(Orchestrator): ${ch.orchestrator.nodeId} / ${ch.orchestrator.model}`;
+    }
+  }
   $('btn-hdr-auto-goal')?.classList.toggle('hidden', !ch.autoGoal);
 
   const hdrDotsEl = $('hdr-model-dots');
@@ -1772,6 +1983,15 @@ function renderHeaderAndInspector() {
   if ($('ins-fast')) $('ins-fast').value = fastOn ? 'fast' : 'default';
   if ($('ins-auto-goal')) $('ins-auto-goal').value = ch.autoGoal ? 'on' : 'off';
   if ($('ins-group-sync')) $('ins-group-sync').value = ch.groupSync !== false ? 'on' : 'off';
+  if ($('ins-trigger-mode')) $('ins-trigger-mode').value = ch.triggerMode === 'mention' ? 'mention' : 'always';
+  if ($('ins-orch-node')) {
+    const orchNode = ch.orchestrator?.nodeId || '';
+    $('ins-orch-node').value = orchNode;
+    populateOrchestratorModels(orchNode, ch.orchestrator?.model || null);
+    if ($('ins-orch-label')) $('ins-orch-label').value = ch.orchestrator?.label || '';
+    if ($('ins-orch-instructions')) $('ins-orch-instructions').value = ch.orchestrator?.instructions || '';
+    $('btn-ins-orch-clear')?.classList.toggle('hidden', !ch.orchestrator);
+  }
   $('ins-topic').value = ch.topic || '';
 
   const insModelsBox = $('ins-models-box');
@@ -2017,7 +2237,14 @@ function renderComposerState(ch) {
     state.steerTargetModel = '';
     modeCodex.textContent = models.length > 1 ? `병렬 전송 (${models.length}모델)` : 'AI에게 전송';
     if (state.composerMode === 'codex') {
-      if (ch?.autoGoal) {
+      if (state.me?.role === 'viewer') {
+        input.placeholder = '보기 전용 권한 — 메시지를 보낼 수 없습니다.';
+        sendBtn.textContent = '읽기 전용';
+      } else if (ch?.triggerMode === 'mention') {
+        const orchHint = ch?.orchestrator ? ' · @orchestrator' : '';
+        input.placeholder = `#${ch.name} 단톡방 — 일반 대화는 AI 미호출 · @nodeId${orchHint} 멘션 시 AI 응답...`;
+        sendBtn.textContent = '전송';
+      } else if (ch?.autoGoal) {
         input.placeholder = `#${ch.name} 의 ${modelDisplayLabel(models[0], ch.nodeId)}에게 목표 지시 (🎯 오토 GOAL 켜짐 · 완료·독립 검증까지 자동 실행)...`;
         sendBtn.textContent = 'GOAL 전송';
       } else {
@@ -3807,7 +4034,7 @@ function renderMemberSidebar() {
       return `
         <div class="member-row" title="${esc(n.label)} — Codex: ${esc(n.codexStatus || n.status)} (${cCnt}), AGY: ${esc(n.agyStatus || 'offline')} (${aCnt})">
           <div class="member-avatar-wrap">
-            <div class="avatar avatar-sm">${osIcon(n.id)}</div>
+            <div class="avatar avatar-sm">${osIcon(n)}</div>
             <span class="member-dot status-${esc(n.status)}"></span>
           </div>
           <div class="member-info">
@@ -4174,6 +4401,14 @@ function connectWs() {
 
 function handleWsEvent({ type, data }) {
   if (type === 'bootstrap') {
+    state.me = data.me || {
+      authorId: 'owner',
+      authorName: 'Owner',
+      role: 'admin',
+      scope: 'hub',
+      channelId: null,
+      isAdmin: true,
+    };
     state.config = data.config;
     state.nodes = data.nodes || [];
     state.channels = data.channels || [];
@@ -4183,16 +4418,35 @@ function handleWsEvent({ type, data }) {
     state.approvals = data.approvals || [];
     state.presence = data.presence || [];
     if (data.usage) state.usage = data.usage;
+    applyIdentityUi();
     if (!state.activeChannelId && state.channels.length > 0) {
+      const sp = new URLSearchParams(location.search);
+      const queryCh = (sp.get('ch') || '').trim();
+      if (queryCh) {
+        sp.delete('ch');
+        const nextQs = sp.toString();
+        const nextUrl = `${location.pathname}${nextQs ? `?${nextQs}` : ''}${location.hash || ''}`;
+        try {
+          history.replaceState(null, '', nextUrl);
+        } catch {
+          // ignore
+        }
+      }
+      const byQuery = queryCh ? state.channels.find((c) => c.slug === queryCh || c.id === queryCh) : null;
       const hash = String(location.hash || '').replace(/^#/, '');
       const hashChan = hash.startsWith('channel=') ? decodeURIComponent(hash.slice('channel='.length)) : '';
       const byHash = hashChan ? state.channels.find((c) => c.slug === hashChan || c.id === hashChan) : null;
-      selectChannel(byHash?.id || state.channels.find((c) => c.id === localStorage.activeChannelId)?.id || state.channels[0].id);
-      if (hash === 'usage' || hash.startsWith('usage=')) {
+      selectChannel(
+        byQuery?.id ||
+          byHash?.id ||
+          state.channels.find((c) => c.id === localStorage.activeChannelId)?.id ||
+          state.channels[0].id
+      );
+      if (state.me.isAdmin && (hash === 'usage' || hash.startsWith('usage='))) {
         const range = hash.split('=')[1];
         if (range === 'today' || range === '7d' || range === 'all') state.usageRange = range;
         setTimeout(() => openUsageModal({ force: false }), 150);
-      } else if (hash === 'mcp' || hash.startsWith('mcp=') || hash === 'remote') {
+      } else if (state.me.isAdmin && (hash === 'mcp' || hash.startsWith('mcp=') || hash === 'remote')) {
         const mcpTab = hash.startsWith('mcp=') ? hash.split('=')[1] : '';
         if (mcpTab) activeMcpClientTab = mcpTab;
         setTimeout(() => openRemoteModal(), 150);
@@ -4214,8 +4468,47 @@ function handleWsEvent({ type, data }) {
       state.usageRange === 'today' &&
       state.usage?.local?.sinceMs != null &&
       Math.abs(Number(state.usage.local.sinceMs) - localMidnight) > 60_000;
-    if (!state.usage || !state.usage.providers || bootTzMismatch) {
+    if (state.me.isAdmin && (!state.usage || !state.usage.providers || bootTzMismatch)) {
       fetchUsage({ force: false, silent: true });
+    }
+    return;
+  }
+
+  if (type === 'node:added') {
+    const idx = state.nodes.findIndex((n) => n.id === data.id);
+    if (idx >= 0) state.nodes[idx] = { ...state.nodes[idx], ...data };
+    else state.nodes.push(data);
+    syncNodeSelectOptions();
+    renderRail();
+    renderChannelSidebar();
+    renderMemberSidebar();
+    renderHeaderAndInspector();
+    if (state.modelPopoverOpen) renderModelPopover();
+    if (isRemoteModalOpen()) renderRemoteNodeCards();
+    return;
+  }
+
+  if (type === 'node:removed') {
+    state.nodes = state.nodes.filter((n) => n.id !== data.id);
+    if (state.activeNodeFilter === data.id) state.activeNodeFilter = 'all';
+    syncNodeSelectOptions();
+    renderRail();
+    renderChannelSidebar();
+    renderMemberSidebar();
+    renderHeaderAndInspector();
+    if (state.modelPopoverOpen) renderModelPopover();
+    if (isRemoteModalOpen()) renderRemoteNodeCards();
+    return;
+  }
+
+  if (type === 'config:update') {
+    state.config = { ...(state.config || {}), ...(data || {}) };
+    const pubInput = $('setup-public-base-url');
+    if (pubInput && document.activeElement !== pubInput) {
+      pubInput.value = state.config.publicBaseUrl || '';
+    }
+    if (isRemoteModalOpen()) {
+      refreshRemoteSetupInfo();
     }
     return;
   }
@@ -4224,10 +4517,15 @@ function handleWsEvent({ type, data }) {
     const idx = state.nodes.findIndex((n) => n.id === data.id);
     if (idx >= 0) state.nodes[idx] = { ...state.nodes[idx], ...data };
     else state.nodes.push(data);
+    syncNodeSelectOptions();
     renderRail();
     renderChannelSidebar();
     renderMemberSidebar();
     if (state.modelPopoverOpen) renderModelPopover();
+    if (isRemoteModalOpen()) {
+      const statusBadge = document.querySelector(`[data-node-status="${CSS.escape(data.id)}"]`);
+      if (statusBadge) statusBadge.textContent = data.status || 'offline';
+    }
     return;
   }
 
@@ -5496,70 +5794,164 @@ function renderMcpSnippetTab() {
   box.textContent = cachedMcpSnippets?.[activeMcpClientTab] || '스니펫을 불러오지 못했습니다.';
 }
 
-async function openRemoteModal() {
-  openModal('modal-remote');
+function isRemoteModalOpen() {
+  const dlg = $('modal-remote');
+  return Boolean(dlg && !dlg.classList.contains('hidden'));
+}
+
+async function refreshRemoteSetupInfo() {
   try {
     const info = await api('/api/remote-setup');
     $('setup-ui-url').textContent = info.tailscaleUiUrl;
     $('setup-win-cmd').textContent = info.windowsCommand;
     $('setup-linux-cmd').textContent = info.linuxCommand;
+    const pubInput = $('setup-public-base-url');
+    if (pubInput && document.activeElement !== pubInput) {
+      pubInput.value = info.publicBaseUrl ?? state.config?.publicBaseUrl ?? '';
+    }
     cachedMcpSnippets = info.mcpSnippets || null;
     renderMcpSnippetTab();
   } catch (err) {
     $('setup-ui-url').textContent = `불러오기 실패: ${err.message}`;
     if ($('setup-mcp-snippet')) $('setup-mcp-snippet').textContent = `불러오기 실패: ${err.message}`;
   }
+}
 
-  $('remote-node-cards').innerHTML = state.nodes
-    .map(
-      (n) => `
+function renderRemoteNodeCards() {
+  const container = $('remote-node-cards');
+  if (!container) return;
+  container.innerHTML = state.nodes
+    .map((n) => {
+      const curOs = resolveNodeOs(n);
+      const tagsText = Array.isArray(n.tags) ? n.tags.join(', ') : '';
+      const metaText = formatNodeMetaText(n.meta);
+      return `
       <form class="remote-node-card" data-node-form="${esc(n.id)}">
         <div class="remote-node-head">
-          <span>${osIcon(n.id)} · ${esc(n.label || n.id)} · ${esc(n.status)}</span>
-          <span class="node-pill ${nodeClass(n.id)}">${esc(n.transport)}</span>
+          <span>${osIcon(n)} · ${esc(n.label || n.id)} · <em class="remote-node-status" data-node-status="${esc(n.id)}">${esc(n.status)}</em></span>
+          <span class="node-pill ${nodeClass(n)}">${esc(n.id)} · ${esc(n.transport)}</span>
         </div>
+        <div class="remote-node-grid-2">
+          <label class="field"><span>표시 이름</span><input name="label" value="${esc(n.label || n.id)}" /></label>
+          <label class="field"><span>약어 (Short)</span><input name="short" maxlength="8" value="${esc(n.short || n.id.slice(0, 4).toUpperCase())}" /></label>
+        </div>
+        <label class="field">
+          <span>OS</span>
+          <select name="os">
+            <option value="macos" ${curOs === 'macos' ? 'selected' : ''}>macos</option>
+            <option value="windows" ${curOs === 'windows' ? 'selected' : ''}>windows</option>
+            <option value="linux" ${curOs === 'linux' ? 'selected' : ''}>linux</option>
+          </select>
+        </label>
         ${
           n.transport === 'ws'
-            ? `<label class="field"><span>Tailscale / LAN IP</span><input name="host" placeholder="예: 100.64.0.20" value="${esc(n.host || '')}" /></label>
-               <label class="field"><span>Port</span><input name="port" type="number" value="${esc(n.port || 4871)}" /></label>
+            ? `<div class="remote-node-grid-2">
+                 <label class="field"><span>Tailscale / LAN IP</span><input name="host" placeholder="예: 100.64.0.20" value="${esc(n.host || '')}" /></label>
+                 <label class="field"><span>Port</span><input name="port" type="number" min="1" max="65535" value="${esc(n.port || 4871)}" /></label>
+               </div>
                <label class="handoff-autostart-row"><input type="checkbox" name="enabled" ${n.enabled ? 'checked' : ''} /><span>원격 노드 활성화</span></label>`
             : `<label class="field"><span>Codex Binary</span><input name="codexBin" value="${esc(n.codexBin || '')}" /></label>
                <label class="field"><span>Antigravity (agy) Binary</span><input name="agyBin" value="${esc(n.agyBin || '')}" /></label>`
         }
         <label class="field"><span>기본 작업 경로</span><input name="defaultCwd" value="${esc(n.defaultCwd || '')}" /></label>
-        <div style="display:flex;gap:6px;justify-content:flex-end">
+        <label class="field"><span>태그 (쉼표 구분)</span><input name="tags" placeholder="예: gpu, build" value="${esc(tagsText)}" /></label>
+        <label class="field"><span>메타데이터 (key=value)</span><textarea name="meta" rows="2" class="remote-node-meta-input" placeholder="region=ap-northeast">${esc(metaText)}</textarea></label>
+        <div class="remote-node-actions">
+          ${
+            n.transport === 'ws'
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-copy-node-setup="${esc(n.id)}">설치 명령 복사</button>
+                 <button type="button" class="btn btn-ghost-danger btn-sm" data-delete-node="${esc(n.id)}">삭제</button>`
+              : ''
+          }
           <button type="submit" class="btn btn-primary btn-sm">저장 &amp; 재연결</button>
         </div>
       </form>
-    `
-    )
+    `;
+    })
     .join('');
 
-  $('remote-node-cards')
-    .querySelectorAll('[data-node-form]')
-    .forEach((form) => {
-      form.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const nodeId = form.dataset.nodeForm;
-        const fd = new FormData(form);
-        const patch = {};
-        for (const [k, v] of fd.entries()) {
-          if (k === 'enabled') continue;
-          patch[k] = k === 'port' ? Number(v) : String(v).trim();
-        }
-        const enabledInput = form.querySelector('input[name="enabled"]');
-        if (enabledInput) {
-          patch.enabled = enabledInput.checked || Boolean(patch.host && !getNode(nodeId)?.host);
-        }
-        try {
-          await api(`/api/nodes/${encodeURIComponent(nodeId)}`, { method: 'PATCH', body: patch });
-          await api(`/api/nodes/${encodeURIComponent(nodeId)}/reconnect`, { method: 'POST', body: {} });
-          toast(`${nodeId.toUpperCase()} 노드 설정을 저장하고 재연결했습니다.`);
-        } catch (err) {
-          toast(err.message, true);
-        }
-      });
+  container.querySelectorAll('[data-copy-node-setup]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const nodeId = btn.dataset.copyNodeSetup;
+      try {
+        const info = await api(`/api/remote-setup?nodeId=${encodeURIComponent(nodeId)}`);
+        const cmd = info.command || (info.os === 'windows' ? info.windowsCommand : info.linuxCommand);
+        await navigator.clipboard?.writeText(cmd);
+        toast(`${nodeId.toUpperCase()} 설치 명령을 클립보드에 복사했습니다.`);
+      } catch (err) {
+        toast(err.message, true);
+      }
     });
+  });
+
+  container.querySelectorAll('[data-delete-node]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const nodeId = btn.dataset.deleteNode;
+      if (!confirm(`원격 노드 "${nodeId}"를 삭제하시겠습니까?`)) return;
+      try {
+        await api(`/api/nodes/${encodeURIComponent(nodeId)}`, { method: 'DELETE' });
+        state.nodes = state.nodes.filter((x) => x.id !== nodeId);
+        if (state.activeNodeFilter === nodeId) state.activeNodeFilter = 'all';
+        syncNodeSelectOptions();
+        renderRail();
+        renderChannelSidebar();
+        renderMemberSidebar();
+        renderRemoteNodeCards();
+        toast(`${nodeId.toUpperCase()} 노드를 삭제했습니다.`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-node-form]').forEach((form) => {
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const nodeId = form.dataset.nodeForm;
+      const fd = new FormData(form);
+      const patch = {};
+      for (const [k, v] of fd.entries()) {
+        if (k === 'enabled') continue;
+        if (k === 'port') {
+          patch.port = Number(v);
+        } else if (k === 'tags') {
+          patch.tags = String(v)
+            .split(',')
+            .map((t) => t.trim())
+            .filter(Boolean);
+        } else if (k === 'meta') {
+          patch.meta = parseNodeMetaText(String(v));
+        } else {
+          patch[k] = String(v).trim();
+        }
+      }
+      const enabledInput = form.querySelector('input[name="enabled"]');
+      if (enabledInput) {
+        patch.enabled = enabledInput.checked || Boolean(patch.host && !getNode(nodeId)?.host);
+      }
+      try {
+        const res = await api(`/api/nodes/${encodeURIComponent(nodeId)}`, { method: 'PATCH', body: patch });
+        if (res?.node) {
+          const idx = state.nodes.findIndex((x) => x.id === nodeId);
+          if (idx >= 0) state.nodes[idx] = { ...state.nodes[idx], ...res.node };
+          syncNodeSelectOptions();
+          renderRail();
+          renderMemberSidebar();
+          renderHeaderAndInspector();
+        }
+        await api(`/api/nodes/${encodeURIComponent(nodeId)}/reconnect`, { method: 'POST', body: {} });
+        toast(`${nodeId.toUpperCase()} 노드 설정을 저장하고 재연결했습니다.`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+}
+
+async function openRemoteModal() {
+  openModal('modal-remote');
+  renderRemoteNodeCards();
+  await refreshRemoteSetupInfo();
 }
 
 // --- Event Listeners ---
@@ -5593,6 +5985,73 @@ function bindEvents() {
   });
   $('btn-rail-remote').addEventListener('click', openRemoteModal);
   $('btn-open-remote').addEventListener('click', openRemoteModal);
+
+  $('hub-config-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const publicBaseUrl = ($('setup-public-base-url')?.value || '').trim();
+    try {
+      const res = await api('/api/config', { method: 'PATCH', body: { publicBaseUrl } });
+      if (res?.config) state.config = { ...(state.config || {}), ...res.config };
+      await refreshRemoteSetupInfo();
+      toast(publicBaseUrl ? `Public Base URL 저장됨: ${publicBaseUrl}` : 'Public Base URL을 초기화했습니다.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $('add-node-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const fd = new FormData(form);
+    const id = String(fd.get('id') || '').trim().toLowerCase();
+    const label = String(fd.get('label') || '').trim();
+    const short = String(fd.get('short') || '').trim();
+    const os = String(fd.get('os') || 'linux').trim();
+    const host = String(fd.get('host') || '').trim();
+    const port = Number(fd.get('port') || 4871);
+    const defaultCwd = String(fd.get('defaultCwd') || '').trim();
+    const tags = String(fd.get('tags') || '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const meta = parseNodeMetaText(String(fd.get('meta') || ''));
+
+    try {
+      const res = await api('/api/nodes', {
+        method: 'POST',
+        body: {
+          id,
+          label: label || id,
+          short: short || undefined,
+          os,
+          host,
+          port,
+          defaultCwd: defaultCwd || undefined,
+          enabled: Boolean(host),
+          tags,
+          meta,
+        },
+      });
+      if (res?.node) {
+        const idx = state.nodes.findIndex((x) => x.id === res.node.id);
+        if (idx >= 0) state.nodes[idx] = res.node;
+        else state.nodes.push(res.node);
+        syncNodeSelectOptions();
+        renderRail();
+        renderChannelSidebar();
+        renderMemberSidebar();
+        renderRemoteNodeCards();
+      }
+      form.reset();
+      const portInput = $('add-node-port');
+      if (portInput) portInput.value = '4871';
+      const details = $('add-node-details');
+      if (details) details.open = false;
+      toast(`원격 노드 "${id}"를 추가했습니다.`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
   $('modal-backdrop').addEventListener('click', closeModals);
   $('drawer-scrim').addEventListener('click', closeDrawers);
   document.querySelectorAll('[data-close-modal]').forEach((b) => b.addEventListener('click', closeModals));
@@ -5963,10 +6422,189 @@ function bindEvents() {
   });
   $('btn-load-older').addEventListener('click', loadOlderMessages);
 
-  $('btn-export-md').addEventListener('click', () => {
+  const exportPop = $('export-popover');
+  $('btn-export-md').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!exportPop) {
+      const ch = getActiveChannel();
+      if (ch) window.open(`/api/channels/${encodeURIComponent(ch.id)}/export`, '_blank');
+      return;
+    }
+    exportPop.classList.toggle('hidden');
+  });
+  document.addEventListener('click', (e) => {
+    if (exportPop && !exportPop.classList.contains('hidden') && !e.target.closest('.export-anchor')) {
+      exportPop.classList.add('hidden');
+    }
+  });
+  document.querySelectorAll('[data-export-fmt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const ch = getActiveChannel();
+      exportPop?.classList.add('hidden');
+      if (!ch) return;
+      const fmt = btn.dataset.exportFmt;
+      if (fmt === 'json') {
+        window.open(`/api/channels/${encodeURIComponent(ch.id)}/export?format=json&download=1`, '_blank');
+      } else if (fmt === 'json-pins') {
+        window.open(`/api/channels/${encodeURIComponent(ch.id)}/export?format=json&pinnedOnly=1&download=1`, '_blank');
+      } else {
+        window.open(`/api/channels/${encodeURIComponent(ch.id)}/export?format=md`, '_blank');
+      }
+    });
+  });
+
+  // Share / QR Invite Modal
+  const populateShareBasePresets = () => {
+    const presetSel = $('share-base-preset');
+    const urlInput = $('share-base-url');
+    if (!presetSel || !urlInput) return;
+    const options = [];
+    const pub = String(state.config?.publicBaseUrl || '').trim().replace(/\/+$/, '');
+    if (pub) options.push({ label: `Public Base URL (${pub})`, value: pub });
+    const tsIp = String(state.config?.tailscaleIp || '').trim();
+    const port = state.config?.port || location.port || '4870';
+    if (tsIp && tsIp !== '127.0.0.1') {
+      const tsUrl = `http://${tsIp}:${port}`;
+      if (!options.some((o) => o.value === tsUrl)) {
+        options.push({ label: `Tailscale (${tsUrl})`, value: tsUrl });
+      }
+    }
+    const origin = location.origin.replace(/\/+$/, '');
+    if (!options.some((o) => o.value === origin)) {
+      options.push({ label: `현재 주소 (${origin})`, value: origin });
+    }
+    presetSel.innerHTML = options.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('');
+    if (options.length) {
+      presetSel.value = options[0].value;
+      urlInput.value = options[0].value;
+    }
+  };
+
+  const renderShareInviteList = async () => {
+    const listEl = $('share-invite-list');
+    if (!listEl) return;
+    listEl.innerHTML = '<div class="codex-import-empty">불러오는 중...</div>';
+    try {
+      const baseUrl = $('share-base-url')?.value.trim() || '';
+      const qs = new URLSearchParams();
+      if (baseUrl) qs.set('baseUrl', baseUrl);
+      const res = await api(`/api/invites${qs.toString() ? `?${qs.toString()}` : ''}`);
+      const invites = res?.invites || [];
+      if (!invites.length) {
+        listEl.innerHTML = '<div class="codex-import-empty">생성된 활성 초대가 없습니다.</div>';
+        return;
+      }
+      listEl.innerHTML = invites
+        .map((inv) => {
+          const scopeTag = inv.scope === 'hub' ? '전체 허브' : `#${inv.channelName || inv.channelSlug || 'channel'}`;
+          const roleTag = inv.role === 'viewer' ? 'Viewer' : inv.role === 'admin' ? 'Admin' : 'Member';
+          const expStr = inv.expiresAt ? new Date(inv.expiresAt).toLocaleString('ko-KR', { hour12: false }) : '무제한';
+          const usesStr = inv.maxUses ? `${inv.useCount}/${inv.maxUses}회` : `${inv.useCount}회`;
+          return `
+            <div class="share-invite-row" data-invite-id="${esc(inv.id)}">
+              <div class="share-invite-info">
+                <div class="share-invite-badges">
+                  <span class="badge-chip">${esc(scopeTag)}</span>
+                  <span class="badge-chip">${esc(roleTag)}</span>
+                  <span class="share-invite-meta">사용 ${esc(usesStr)} · 만료 ${esc(expStr)}</span>
+                </div>
+                <div class="share-invite-url">${esc(inv.joinUrl)}</div>
+              </div>
+              <div class="share-invite-actions">
+                <button type="button" class="btn btn-secondary btn-sm" data-invite-show-qr="${esc(inv.id)}">QR</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-invite-copy="${esc(inv.joinUrl)}">복사</button>
+                <button type="button" class="btn btn-ghost-danger btn-sm" data-invite-revoke="${esc(inv.id)}">취소</button>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+
+      listEl.querySelectorAll('[data-invite-copy]').forEach((b) => {
+        b.addEventListener('click', () => copyText(b.dataset.inviteCopy, '초대 링크를 복사했습니다.'));
+      });
+      listEl.querySelectorAll('[data-invite-show-qr]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const inv = invites.find((x) => x.id === b.dataset.inviteShowQr);
+          if (!inv) return;
+          $('share-qr-svg').innerHTML = inv.qrSvg || '';
+          $('share-join-url').textContent = inv.joinUrl || '';
+          $('share-qr-result')?.classList.remove('hidden');
+        });
+      });
+      listEl.querySelectorAll('[data-invite-revoke]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const id = b.dataset.inviteRevoke;
+          if (!id) return;
+          try {
+            await api(`/api/invites/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            toast('초대를 취소하고 연결된 세션을 종료했습니다.');
+            renderShareInviteList();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+    } catch (err) {
+      listEl.innerHTML = `<div class="codex-import-empty">불러오기 실패: ${esc(err.message)}</div>`;
+    }
+  };
+
+  const openShareModal = () => {
     const ch = getActiveChannel();
-    if (!ch) return;
-    window.open(`/api/channels/${encodeURIComponent(ch.id)}/export`, '_blank');
+    if ($('share-modal-sub')) {
+      $('share-modal-sub').textContent = ch
+        ? `#${ch.name} 채널 또는 허브 초대 링크와 오프라인 QR 코드를 생성합니다.`
+        : '허브 초대 링크와 오프라인 QR 코드를 생성합니다.';
+    }
+    populateShareBasePresets();
+    $('share-qr-result')?.classList.add('hidden');
+    openModal('modal-share');
+    renderShareInviteList();
+  };
+
+  $('btn-share-qr')?.addEventListener('click', openShareModal);
+  $('share-base-preset')?.addEventListener('change', (e) => {
+    if ($('share-base-url')) $('share-base-url').value = e.target.value;
+  });
+  $('btn-share-refresh')?.addEventListener('click', renderShareInviteList);
+  $('btn-share-copy')?.addEventListener('click', () => {
+    const text = $('share-join-url')?.textContent || '';
+    if (text) copyText(text, '초대 링크를 복사했습니다.');
+  });
+  $('share-invite-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ch = getActiveChannel();
+    const scope = $('share-scope')?.value === 'hub' ? 'hub' : 'channel';
+    const role = $('share-role')?.value || 'member';
+    const baseUrl = $('share-base-url')?.value.trim() || '';
+    const defaultAuthorName = $('share-default-name')?.value.trim() || '';
+    const expiryHours = Number($('share-expiry')?.value || 0);
+    const maxUsesRaw = $('share-max-uses')?.value.trim();
+    const maxUses = maxUsesRaw ? Number(maxUsesRaw) : null;
+    try {
+      const endpoint =
+        scope === 'channel' && ch ? `/api/channels/${encodeURIComponent(ch.id)}/invites` : '/api/invites';
+      const res = await api(endpoint, {
+        method: 'POST',
+        body: {
+          scope,
+          channelId: scope === 'channel' ? ch?.id : null,
+          role,
+          defaultAuthorName,
+          expiresInHours: expiryHours > 0 ? expiryHours : null,
+          maxUses: maxUses && maxUses > 0 ? maxUses : null,
+          baseUrl: baseUrl || undefined,
+        },
+      });
+      if ($('share-qr-svg')) $('share-qr-svg').innerHTML = res.qrSvg || '';
+      if ($('share-join-url')) $('share-join-url').textContent = res.joinUrl || '';
+      $('share-qr-result')?.classList.remove('hidden');
+      toast('초대 링크와 QR 코드를 생성했습니다.');
+      renderShareInviteList();
+    } catch (err) {
+      toast(err.message, true);
+    }
   });
 
   $('btn-usage')?.addEventListener('click', () => openUsageModal({ force: false }));
@@ -6277,6 +6915,61 @@ function bindEvents() {
     }
   });
 
+  const buildOrchestratorPayloadFromInspector = () => {
+    const nodeId = $('ins-orch-node')?.value || '';
+    if (!nodeId) return null;
+    const model = $('ins-orch-model')?.value || state.config?.defaults?.model || 'gpt-5.3-codex';
+    const label = $('ins-orch-label')?.value.trim() || '';
+    const instructions = $('ins-orch-instructions')?.value.trim() || '';
+    return { nodeId, model, label, instructions };
+  };
+
+  $('ins-orch-node')?.addEventListener('change', (e) => {
+    const nodeId = e.target.value;
+    const ch = getActiveChannel();
+    const preferred = ch?.orchestrator?.nodeId === nodeId ? ch.orchestrator.model : null;
+    populateOrchestratorModels(nodeId, preferred);
+  });
+
+  $('btn-ins-orch-save')?.addEventListener('click', async () => {
+    const ch = getActiveChannel();
+    if (!ch) return;
+    try {
+      const orchestrator = buildOrchestratorPayloadFromInspector();
+      const res = await api(`/api/channels/${encodeURIComponent(ch.id)}`, {
+        method: 'PATCH',
+        body: { orchestrator },
+      });
+      if (res?.channel) {
+        upsertChannelLocal(res.channel);
+        renderChannelSidebar();
+        renderHeaderAndInspector();
+      }
+      toast(orchestrator ? `🧭 설계자를 ${orchestrator.nodeId} / ${orchestrator.model}로 지정했습니다.` : '설계자 지정을 해제했습니다.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $('btn-ins-orch-clear')?.addEventListener('click', async () => {
+    const ch = getActiveChannel();
+    if (!ch) return;
+    try {
+      const res = await api(`/api/channels/${encodeURIComponent(ch.id)}`, {
+        method: 'PATCH',
+        body: { orchestrator: null },
+      });
+      if (res?.channel) {
+        upsertChannelLocal(res.channel);
+        renderChannelSidebar();
+        renderHeaderAndInspector();
+      }
+      toast('설계자 지정을 해제했습니다.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
   $('inspector-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const ch = getActiveChannel();
@@ -6291,6 +6984,8 @@ function bindEvents() {
           serviceTier: $('ins-fast')?.value || 'default',
           autoGoal: $('ins-auto-goal')?.value === 'on',
           groupSync: $('ins-group-sync')?.value !== 'off',
+          triggerMode: $('ins-trigger-mode')?.value === 'mention' ? 'mention' : 'always',
+          orchestrator: buildOrchestratorPayloadFromInspector(),
           approvalPolicy: $('ins-approval').value,
           topic: $('ins-topic').value.trim(),
         },
@@ -6417,14 +7112,16 @@ function modelAvatar(id, size = '') {
 function badge(id) {
   return `<small class="tier" style="--accent:${modelColor(id)}" title="${esc(id)}">${modelBrand(id).alt.split(' ')[0]} · ${(tier(id) || 'custom').replace('orchestrator', 'orch').toUpperCase()}</small>`;
 }
-function osIcon(id) {
-  if (id === 'mac') {
-    return `<svg class="os os-mac ${nodeClass(id)}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z"/></svg>`;
+function osIcon(nodeOrId) {
+  const os = resolveNodeOs(nodeOrId);
+  const cls = nodeClass(nodeOrId);
+  if (os === 'macos') {
+    return `<svg class="os os-mac ${cls}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z"/></svg>`;
   }
-  if (id === 'win') {
-    return `<svg class="os os-win ${nodeClass(id)}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 3h8.5v8.5H3zm9.5 0H21v8.5h-8.5zM3 12.5h8.5V21H3zm9.5 0H21V21h-8.5z"/></svg>`;
+  if (os === 'windows') {
+    return `<svg class="os os-win ${cls}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 3h8.5v8.5H3zm9.5 0H21v8.5h-8.5zM3 12.5h8.5V21H3zm9.5 0H21V21h-8.5z"/></svg>`;
   }
-  return `<svg class="os os-linux ${nodeClass(id)}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17l6-6-6-6M12 19h8"/></svg>`;
+  return `<svg class="os os-linux ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17l6-6-6-6M12 19h8"/></svg>`;
 }
 function renderModels() {
   const ch = getActiveChannel(),
@@ -6832,9 +7529,10 @@ function isLikelyBinaryFile(file) {
 }
 
 async function uploadNodeFileAttachment(file, item, expectedChannelId) {
-  const nodeId = item.nodeId || 'mac';
+  const chId = expectedChannelId || state.activeChannelId;
+  if (!chId) return;
   try {
-    const res = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/uploads?name=${encodeURIComponent(item.name)}`, {
+    const res = await fetch(`/api/channels/${encodeURIComponent(chId)}/uploads?name=${encodeURIComponent(item.name)}`, {
       method: 'POST',
       headers: {
         'Content-Type': file.type || 'application/octet-stream',
@@ -6850,22 +7548,26 @@ async function uploadNodeFileAttachment(file, item, expectedChannelId) {
     }
     item.status = 'ready';
     item.remotePath = data.path;
-    item.downloadUrl = data.downloadUrl || `/api/nodes/${encodeURIComponent(nodeId)}/files?path=${encodeURIComponent(data.path)}`;
-    const nodeShort = getNode(nodeId)?.short || nodeId.toUpperCase();
+    item.downloadUrl = data.downloadUrl || `/api/channels/${encodeURIComponent(chId)}/files?path=${encodeURIComponent(data.savedName || data.path)}`;
     if (item.kind === 'image' && data.isImage) {
-      item.previewUrl = data.previewUrl || `/api/nodes/${encodeURIComponent(nodeId)}/media?path=${encodeURIComponent(data.path)}`;
-      item.block = `![${item.name}](<${data.path}>)`;
+      item.previewUrl = data.previewUrl || `/api/channels/${encodeURIComponent(chId)}/media?path=${encodeURIComponent(data.savedName || data.path)}`;
+      item.block = `![${item.name}](<${item.previewUrl}>)`;
       renderFiles();
-      toast(`🖼 ${item.name} 이미지 첨부됨 (${fmtFileSize(item.size)} · ${nodeShort})`);
+      toast(`🖼 ${item.name} 이미지 첨부됨 (${fmtFileSize(item.size)} · HUB)`);
+    } else if (data.isVideo && data.previewUrl) {
+      item.previewUrl = data.previewUrl;
+      item.block = `> 🎬 **동영상**: [${item.name}](<${data.previewUrl}>) (${fmtFileSize(item.size)})`;
+      renderFiles();
+      toast(`🎬 ${item.name} 동영상 첨부됨 (${fmtFileSize(item.size)} · HUB)`);
     } else {
       if (item.kind === 'image') {
         revokeAttachmentObjectUrls([item]);
         item.objectUrl = null;
         item.kind = 'file';
       }
-      item.block = `> 📎 **첨부 파일**: [${item.name}](<${data.path}>) (${fmtFileSize(item.size)})`;
+      item.block = `> 📎 **첨부 파일**: [${item.name}](<${item.downloadUrl}>) (${fmtFileSize(item.size)})`;
       renderFiles();
-      toast(`📦 ${item.name} 파일 첨부됨 (${fmtFileSize(item.size)} · ${nodeShort})`);
+      toast(`📦 ${item.name} 파일 첨부됨 (${fmtFileSize(item.size)} · HUB)`);
     }
   } catch (err) {
     if (expectedChannelId !== state.activeChannelId || !files.some((f) => f.id === item.id)) {
@@ -8002,7 +8704,7 @@ const slashSpecs = [
   {
     name: 'node',
     cat: 'CHAN',
-    args: '[mac|win|linux]',
+    args: '[node-id]',
     desc: '채널 실행 노드 전환',
     run: async (arg) => {
       const ch = getActiveChannel();
@@ -8015,7 +8717,7 @@ const slashSpecs = [
       if (val && state.nodes.some((n) => n.id === val)) return apply(val);
       menu(
         $('composer-box'),
-        state.nodes.map((n) => [`${n.short} · ${shortNodeTitle(n)}`, () => apply(n.id), osIcon(n.id)])
+        state.nodes.map((n) => [`${n.short} · ${shortNodeTitle(n)}`, () => apply(n.id), osIcon(n)])
       );
     },
   },
@@ -8207,7 +8909,7 @@ function search() {
         renderAll();
         if (innerWidth <= 760) $('btn-mobile-channels').click();
       },
-      osIcon(n.id),
+      osIcon(n),
     ]),
     ['📥 기존 Codex 세션 불러오기', openImportCodexModal],
     ['새 채널', openNewChannelModal],

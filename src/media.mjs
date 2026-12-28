@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream, mkdirSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, extname, isAbsolute, join, resolve } from 'node:path';
+import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // 20 MB
+export const MAX_VIDEO_BYTES = 256 * 1024 * 1024; // 256 MB
 export const MAX_UPLOAD_BYTES = 256 * 1024 * 1024; // 256 MB (any file)
 export const MAX_FILE_DOWNLOAD_BYTES = 256 * 1024 * 1024; // 256 MB
 
@@ -16,6 +17,12 @@ export const RASTER_IMAGE_MIME = Object.freeze({
   '.gif': 'image/gif',
   '.bmp': 'image/bmp',
   '.avif': 'image/avif',
+});
+
+export const VIDEO_MIME = Object.freeze({
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
 });
 
 export function buildContentDisposition(rawFileName, disposition = 'attachment') {
@@ -417,7 +424,9 @@ export function streamUploadedFileToDisk(req, { rawName = 'file', uploadDir, max
       }
       const sig = detectRasterImageSignature(headBuf);
       const isImage = Boolean(sig);
-      const { fileName } = sanitizeUploadFilenameParts(rawName, isImage ? sig.ext : '');
+      const { fileName, ext } = sanitizeUploadFilenameParts(rawName, isImage ? sig.ext : '');
+      const videoMime = !isImage ? VIDEO_MIME[ext.toLowerCase()] || null : null;
+      const isVideo = Boolean(videoMime);
       const uniqueName = `${Date.now()}-${randomBytes(4).toString('hex')}-${fileName}`;
       const destPath = join(dir, uniqueName);
       try {
@@ -433,8 +442,13 @@ export function streamUploadedFileToDisk(req, { rawName = 'file', uploadDir, max
         fileName,
         savedName: uniqueName,
         size: total,
-        mime: isImage ? sig.mime : String(req.headers?.['content-type'] || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream',
+        mime: isImage
+          ? sig.mime
+          : videoMime ||
+            String(req.headers?.['content-type'] || 'application/octet-stream').split(';')[0].trim() ||
+            'application/octet-stream',
         isImage,
+        isVideo,
       });
     });
   });
@@ -562,6 +576,215 @@ export function inspectLocalDownloadFile(rawPath, { cwd = '' } = {}) {
 
 export function serveLocalFileDownload(req, res, { rawPath, cwd = '' }) {
   const result = inspectLocalDownloadFile(rawPath, { cwd });
+  if (!result.ok) {
+    res.writeHead(result.status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({ error: result.error }));
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': String(result.size),
+    'Content-Disposition': buildContentDisposition(result.fileName, 'attachment'),
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'",
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+  });
+  if ((req.method || 'GET').toUpperCase() === 'HEAD') {
+    res.end();
+    return;
+  }
+
+  const stream = createReadStream(result.realPath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Failed to read file' }));
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+export function isPathInsideDir(targetRealPath, rootDir) {
+  if (!targetRealPath || !rootDir) return false;
+  let rootReal;
+  try {
+    rootReal = realpathSync(rootDir);
+  } catch {
+    return false;
+  }
+  const isWin = process.platform === 'win32';
+  const a = isWin ? rootReal.toLowerCase() : rootReal;
+  const b = isWin ? targetRealPath.toLowerCase() : targetRealPath;
+  const rel = relative(a, b);
+  return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+export function inspectScopedUploadFile(rawPath, { uploadDir, mediaOnly = false } = {}) {
+  const norm = normalizeMediaPathInput(rawPath);
+  if (!norm.ok) return norm;
+  if (!uploadDir) return { ok: false, status: 500, error: 'Upload directory not configured' };
+
+  try {
+    mkdirSync(uploadDir, { recursive: true });
+  } catch {
+    // ignore
+  }
+
+  let rootReal;
+  try {
+    rootReal = realpathSync(uploadDir);
+  } catch {
+    return { ok: false, status: 404, error: 'Upload directory unavailable' };
+  }
+
+  const p = norm.path;
+  const candidate = isAbsolute(p) ? resolve(p) : resolve(rootReal, p);
+
+  // Quick pre-check before touching disk outside uploadDir
+  const isWin = process.platform === 'win32';
+  const preRel = relative(isWin ? rootReal.toLowerCase() : rootReal, isWin ? candidate.toLowerCase() : candidate);
+  if (!preRel || preRel.startsWith('..') || isAbsolute(preRel)) {
+    return { ok: false, status: 403, error: 'Access denied: path outside upload directory' };
+  }
+
+  let realPath;
+  try {
+    realPath = realpathSync(candidate);
+  } catch (err) {
+    if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+      return { ok: false, status: 403, error: 'Permission denied' };
+    }
+    return { ok: false, status: 404, error: 'File not found' };
+  }
+
+  if (!isPathInsideDir(realPath, rootReal)) {
+    return { ok: false, status: 403, error: 'Access denied: path outside upload directory' };
+  }
+
+  if (isBlockedSensitiveFilePath(realPath)) {
+    return { ok: false, status: 403, error: 'Download blocked for sensitive file' };
+  }
+
+  let st;
+  try {
+    st = statSync(realPath);
+  } catch {
+    return { ok: false, status: 404, error: 'File not found' };
+  }
+  if (!st.isFile()) return { ok: false, status: 404, error: 'Not a regular file' };
+
+  const ext = extname(realPath).toLowerCase();
+  const imgMime = RASTER_IMAGE_MIME[ext] || null;
+  const vidMime = VIDEO_MIME[ext] || null;
+
+  if (mediaOnly) {
+    if (!imgMime && !vidMime) {
+      return { ok: false, status: 415, error: 'Unsupported media type (raster images and mp4/mov/webm videos only)' };
+    }
+    const maxBytes = vidMime ? MAX_VIDEO_BYTES : MAX_MEDIA_BYTES;
+    if (st.size > maxBytes) {
+      return { ok: false, status: 413, error: 'Media exceeds size limit' };
+    }
+    return {
+      ok: true,
+      realPath,
+      size: st.size,
+      fileName: basename(realPath),
+      mime: imgMime || vidMime,
+      isVideo: Boolean(vidMime),
+      isImage: Boolean(imgMime),
+    };
+  }
+
+  if (st.size > MAX_FILE_DOWNLOAD_BYTES) {
+    return { ok: false, status: 413, error: 'File exceeds 256 MB download limit' };
+  }
+  return {
+    ok: true,
+    realPath,
+    size: st.size,
+    fileName: basename(realPath),
+    mime: imgMime || vidMime || 'application/octet-stream',
+    isVideo: Boolean(vidMime),
+    isImage: Boolean(imgMime),
+  };
+}
+
+export function serveScopedUploadMedia(req, res, { rawPath, uploadDir, download = false }) {
+  const result = inspectScopedUploadFile(rawPath, { uploadDir, mediaOnly: true });
+  if (!result.ok) {
+    res.writeHead(result.status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({ error: result.error }));
+    return;
+  }
+
+  const rangeHeader = req.headers?.range;
+  const baseHeaders = {
+    'Content-Type': result.mime,
+    'Cache-Control': 'private, max-age=300',
+    'Accept-Ranges': 'bytes',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'",
+    'Referrer-Policy': 'no-referrer',
+  };
+  if (download) {
+    baseHeaders['Content-Disposition'] = buildContentDisposition(result.fileName, 'attachment');
+  }
+
+  let start = 0;
+  let end = result.size - 1;
+  let statusCode = 200;
+
+  if (rangeHeader && /^bytes=\d*-\d*$/i.test(String(rangeHeader).trim()) && result.size > 0) {
+    const [rawStart, rawEnd] = String(rangeHeader).trim().slice(6).split('-');
+    if (rawStart === '' && rawEnd !== '') {
+      const suffixLen = Math.min(Number(rawEnd), result.size);
+      start = Math.max(0, result.size - suffixLen);
+      end = result.size - 1;
+    } else {
+      start = rawStart ? Number(rawStart) : 0;
+      end = rawEnd ? Math.min(Number(rawEnd), result.size - 1) : result.size - 1;
+    }
+    if (start > end || start >= result.size || start < 0) {
+      res.writeHead(416, { 'Content-Range': `bytes */${result.size}` });
+      res.end();
+      return;
+    }
+    statusCode = 206;
+    baseHeaders['Content-Range'] = `bytes ${start}-${end}/${result.size}`;
+  }
+
+  baseHeaders['Content-Length'] = String(result.size === 0 ? 0 : end - start + 1);
+  res.writeHead(statusCode, baseHeaders);
+  if ((req.method || 'GET').toUpperCase() === 'HEAD' || result.size === 0) {
+    res.end();
+    return;
+  }
+
+  const stream = createReadStream(result.realPath, { start, end });
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Failed to read media file' }));
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+export function serveScopedUploadFile(req, res, { rawPath, uploadDir }) {
+  const result = inspectScopedUploadFile(rawPath, { uploadDir, mediaOnly: false });
   if (!result.ok) {
     res.writeHead(result.status, {
       'Content-Type': 'application/json; charset=utf-8',

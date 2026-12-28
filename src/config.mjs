@@ -1,13 +1,152 @@
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export const DATA_DIR = process.env.AGENT_CORD_HOME || join(homedir(), '.agent-cord');
 export const CONFIG_PATH = join(DATA_DIR, 'config.json');
 export const DB_PATH = join(DATA_DIR, 'cord.db');
 export const PID_PATH = join(DATA_DIR, 'hub.pid');
 export const LOG_PATH = join(DATA_DIR, 'hub.log');
+
+export const NODE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const FORBIDDEN_META_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function validateNodeId(id) {
+  if (typeof id !== 'string') {
+    throw new Error('Node ID is required and must be a string');
+  }
+  const clean = id.trim();
+  if (!NODE_ID_RE.test(clean)) {
+    throw new Error(
+      `Invalid node ID "${id}". Must match /^[a-z0-9][a-z0-9_-]{0,31}$/ (lowercase letters, digits, hyphens, underscores; 1-32 chars).`
+    );
+  }
+  if (clean === 'all') {
+    throw new Error('Node ID "all" is reserved');
+  }
+  return clean;
+}
+
+export function normalizeNodeOs(os, fallbackId = '', { strict = false } = {}) {
+  const raw = typeof os === 'string' ? os.trim().toLowerCase() : '';
+  if (!raw) {
+    const id = String(fallbackId || '').trim().toLowerCase();
+    if (id === 'mac' || id.startsWith('mac')) return 'macos';
+    if (id === 'win' || id.startsWith('win')) return 'windows';
+    return 'linux';
+  }
+  if (raw === 'macos' || raw === 'mac' || raw === 'darwin' || raw === 'osx') return 'macos';
+  if (raw === 'windows' || raw === 'win' || raw === 'win32') return 'windows';
+  if (raw === 'linux') return 'linux';
+  if (strict) {
+    throw new Error(`Invalid node os "${os}". Expected "macos", "windows", or "linux".`);
+  }
+  return 'linux';
+}
+
+export function normalizeNodeTags(tags) {
+  let list = [];
+  if (Array.isArray(tags)) {
+    list = tags;
+  } else if (typeof tags === 'string') {
+    list = tags.split(',');
+  } else {
+    return [];
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const clean = String(item ?? '').trim().slice(0, 64);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+
+export function normalizeNodeMeta(meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
+  const out = {};
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(meta)) {
+    const key = String(rawKey ?? '').trim().slice(0, 64);
+    if (!key || FORBIDDEN_META_KEYS.has(key)) continue;
+    if (rawVal === undefined || rawVal === null) continue;
+    const val = String(rawVal).trim().slice(0, 512);
+    if (!val) continue;
+    out[key] = val;
+    count += 1;
+    if (count >= 64) break;
+  }
+  return out;
+}
+
+export function normalizePublicBaseUrl(rawUrl) {
+  if (rawUrl === undefined || rawUrl === null) return '';
+  if (typeof rawUrl !== 'string') {
+    throw new Error('publicBaseUrl must be a string');
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error('Invalid publicBaseUrl');
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Malformed publicBaseUrl: "${trimmed}"`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported publicBaseUrl protocol: ${parsed.protocol}`);
+  }
+  return parsed.href.replace(/\/+$/, '');
+}
+
+export function normalizeNodeConfig(id, nodeRaw = {}, baseNode = null) {
+  const cleanId = String(nodeRaw?.id || id || '').trim();
+  const merged = { ...(baseNode || {}), ...(nodeRaw || {}) };
+  const os = normalizeNodeOs(merged.os, cleanId);
+  const transport = merged.transport === 'stdio' ? 'stdio' : 'ws';
+  const fallbackShort =
+    cleanId.slice(0, 4).toUpperCase() || (os === 'windows' ? 'WIN' : os === 'macos' ? 'MAC' : 'LNX');
+  const short = String(merged.short || fallbackShort).trim().slice(0, 8).toUpperCase() || fallbackShort;
+  const defaultCwd =
+    merged.defaultCwd !== undefined && merged.defaultCwd !== null
+      ? String(merged.defaultCwd)
+      : transport === 'stdio'
+        ? homedir()
+        : os === 'windows'
+          ? 'C:\\Users\\Public'
+          : os === 'macos'
+            ? '~'
+            : '/home';
+
+  const out = {
+    ...merged,
+    id: cleanId,
+    label: String(merged.label || cleanId).trim() || cleanId,
+    short,
+    os,
+    transport,
+    defaultCwd,
+    enabled: merged.enabled !== undefined ? Boolean(merged.enabled) : transport === 'stdio',
+    tags: normalizeNodeTags(merged.tags),
+    meta: normalizeNodeMeta(merged.meta),
+  };
+
+  if (transport === 'ws') {
+    out.host = String(merged.host ?? '').trim();
+    const portNum = Number(merged.port);
+    out.port = Number.isInteger(portNum) && portNum > 0 && portNum <= 65535 ? portNum : 4871;
+  } else {
+    out.codexBin = merged.codexBin || detectLocalCodexBin();
+    out.agyBin = merged.agyBin || detectLocalAgyBin();
+  }
+  return out;
+}
 
 function detectTailscaleIp() {
   const ifaces = networkInterfaces();
@@ -88,6 +227,8 @@ export function defaultConfig(platform = process.platform) {
         agyBin: detectLocalAgyBin(),
         defaultCwd: homedir(),
         enabled: true,
+        tags: [],
+        meta: {},
       };
     }
     return {
@@ -100,6 +241,8 @@ export function defaultConfig(platform = process.platform) {
       port: 4871,
       defaultCwd: remoteCwd,
       enabled: false,
+      tags: [],
+      meta: {},
     };
   };
 
@@ -108,6 +251,7 @@ export function defaultConfig(platform = process.platform) {
     host: process.env.AGENT_CORD_HOST || '0.0.0.0',
     port: Number(process.env.AGENT_CORD_PORT || 4870),
     tailscaleIp: tsIp,
+    publicBaseUrl: '',
     authToken: randomBytes(24).toString('hex'),
     defaults: {
       model: DEFAULT_CODEX_MODEL,
@@ -145,26 +289,43 @@ export function defaultConfig(platform = process.platform) {
   };
 }
 
-export function ensureDataDir() {
-  mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+export function ensureDataDir(dir = DATA_DIR) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
-export function loadConfig() {
-  ensureDataDir();
-  if (!existsSync(CONFIG_PATH)) {
+export function loadConfig(configPath = CONFIG_PATH) {
+  ensureDataDir(dirname(configPath));
+  if (!existsSync(configPath)) {
     const cfg = defaultConfig();
-    saveConfig(cfg);
+    saveConfig(cfg, configPath);
     return cfg;
   }
-  const raw = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+  const raw = JSON.parse(readFileSync(configPath, 'utf8'));
   const base = defaultConfig();
-  const mergedNodes = { ...base.nodes };
-  for (const [id, nodeRaw] of Object.entries(raw.nodes || {})) {
-    mergedNodes[id] = { ...(base.nodes[id] || {}), ...(nodeRaw || {}) };
+  const rawNodes = raw.nodes && typeof raw.nodes === 'object' ? raw.nodes : null;
+  const rawNodeEntries = rawNodes ? Object.entries(rawNodes) : [];
+  const mergedNodes = {};
+  if (rawNodeEntries.length > 0) {
+    for (const [id, nodeRaw] of rawNodeEntries) {
+      mergedNodes[id] = normalizeNodeConfig(id, nodeRaw, base.nodes[id] || null);
+    }
+  } else {
+    for (const [id, nodeBase] of Object.entries(base.nodes)) {
+      mergedNodes[id] = normalizeNodeConfig(id, nodeBase, nodeBase);
+    }
+  }
+  let publicBaseUrl = '';
+  if (typeof raw.publicBaseUrl === 'string' && raw.publicBaseUrl.trim()) {
+    try {
+      publicBaseUrl = normalizePublicBaseUrl(raw.publicBaseUrl);
+    } catch {
+      publicBaseUrl = '';
+    }
   }
   const merged = {
     ...base,
     ...raw,
+    publicBaseUrl,
     defaults: { ...base.defaults, ...(raw.defaults || {}) },
     nodes: mergedNodes,
   };
@@ -173,13 +334,13 @@ export function loadConfig() {
   return merged;
 }
 
-export function saveConfig(cfg) {
-  ensureDataDir();
-  const tmp = `${CONFIG_PATH}.${process.pid}.tmp`;
+export function saveConfig(cfg, configPath = CONFIG_PATH) {
+  ensureDataDir(dirname(configPath));
+  const tmp = `${configPath}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
-  renameSync(tmp, CONFIG_PATH);
+  renameSync(tmp, configPath);
   try {
-    chmodSync(CONFIG_PATH, 0o600);
+    chmodSync(configPath, 0o600);
   } catch {
     // Ignore on platforms that do not support chmod.
   }
@@ -189,6 +350,7 @@ export function sanitizeConfigForClient(cfg) {
   return {
     port: cfg.port,
     tailscaleIp: cfg.tailscaleIp,
+    publicBaseUrl: typeof cfg.publicBaseUrl === 'string' ? cfg.publicBaseUrl : '',
     defaults: cfg.defaults,
     nodes: cfg.nodes,
   };

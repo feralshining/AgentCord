@@ -414,13 +414,17 @@ export class CodexNodeClient extends EventEmitter {
       enableCrossNodeMcp: this.enableCrossNodeMcp,
       hubPort: this.hubPort,
     });
-    const child = spawn(bin, spawnArgs, {
+    const isWinJsScript = process.platform === 'win32' && /\.(mjs|cjs|js)$/i.test(bin);
+    const spawnCmd = isWinJsScript ? process.execPath : bin;
+    const finalArgs = isWinJsScript ? [bin, ...spawnArgs] : spawnArgs;
+    const child = spawn(spawnCmd, finalArgs, {
       cwd: existsSync(this.config.defaultCwd) ? this.config.defaultCwd : process.cwd(),
       env: { ...process.env, AGENT_CORD_WORKER: '1', AGENT_CORD_WORKER_NODE: workerNodeId },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this._child = child;
     this._stdoutBuf = '';
+    child.stdin?.on('error', () => {});
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {

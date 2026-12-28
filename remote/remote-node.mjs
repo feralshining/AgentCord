@@ -192,13 +192,21 @@ function detectAgyBin() {
   return null;
 }
 
+function resolveNodeScriptSpawn(bin, args) {
+  if (platform() === 'win32' && /\.(mjs|cjs|js)$/i.test(bin)) {
+    return { cmd: process.execPath, args: [bin, ...args], isJsScript: true };
+  }
+  return { cmd: bin, args, isJsScript: false };
+}
+
 function probeBinaryVersion(bin) {
   if (!bin) return null;
   try {
-    const res = spawnSync(bin, ['--version'], {
+    const launch = resolveNodeScriptSpawn(bin, ['--version']);
+    const res = spawnSync(launch.cmd, launch.args, {
       encoding: 'utf8',
       timeout: 5000,
-      shell: platform() === 'win32' && /\.(cmd|bat)$/i.test(bin),
+      shell: !launch.isJsScript && platform() === 'win32' && /\.(cmd|bat)$/i.test(bin),
     });
     if (res.status !== 0) return null;
     return (res.stdout || res.stderr || '').trim().split('\n')[0] || 'unknown';
@@ -424,10 +432,11 @@ function ensureAppServer() {
   stdoutBuf = '';
   refreshCodexBinIfNeeded(false);
 
-  const needsShell = platform() === 'win32' && /\.(cmd|bat)$/i.test(CODEX_BIN);
   const appServerArgs = buildRemoteAppServerArgs();
+  const launch = resolveNodeScriptSpawn(CODEX_BIN, appServerArgs);
+  const needsShell = !launch.isJsScript && platform() === 'win32' && /\.(cmd|bat)$/i.test(CODEX_BIN);
   console.log(`[agent-cord-node] Spawning ${CODEX_BIN} ${appServerArgs.join(' ')} (cwd=${DEFAULT_CWD})`);
-  const spawned = spawn(CODEX_BIN, appServerArgs, {
+  const spawned = spawn(launch.cmd, launch.args, {
     cwd: existsSync(DEFAULT_CWD) ? DEFAULT_CWD : process.cwd(),
     env: { ...process.env, AGENT_CORD_WORKER: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -1091,7 +1100,8 @@ const server = createServer((req, res) => {
       return;
     }
     const ver = probeBinaryVersion(agyBin);
-    const proc = spawn(agyBin, ['models'], { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const launch = resolveNodeScriptSpawn(agyBin, ['models']);
+    const proc = spawn(launch.cmd, launch.args, { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
@@ -1121,7 +1131,8 @@ const server = createServer((req, res) => {
       return;
     }
     const ver = probeBinaryVersion(agyBin);
-    const proc = spawn(agyBin, ['usage', '--json'], { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const launch = resolveNodeScriptSpawn(agyBin, ['usage', '--json']);
+    const proc = spawn(launch.cmd, launch.args, { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
@@ -1205,7 +1216,8 @@ server.on('upgrade', (req, socket) => {
     if (useSandbox) args.push('--sandbox');
     if (autoApprove) args.push('--dangerously-skip-permissions');
 
-    const agyProc = spawn(agyBin, args, {
+    const launch = resolveNodeScriptSpawn(agyBin, args);
+    const agyProc = spawn(launch.cmd, launch.args, {
       cwd: existsSync(reqCwd) ? reqCwd : DEFAULT_CWD,
       env: { ...process.env },
       stdio: ['pipe', 'pipe', 'pipe'],

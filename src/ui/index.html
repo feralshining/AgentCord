@@ -73,7 +73,7 @@
           <div class="profile-user">
             <div class="avatar avatar-owner avatar-sm" id="owner-icon"></div>
             <div class="profile-meta">
-              <div class="profile-name">Owner <small>YOU</small></div>
+              <div id="profile-name" class="profile-name">Owner <small>YOU</small></div>
               <div id="profile-sub" class="profile-sub">로컬 허브 연결됨</div>
             </div>
           </div>
@@ -97,6 +97,8 @@
             <span class="hash-icon" aria-hidden="true">#</span>
             <h2 id="active-channel-name" class="channel-heading">general</h2>
             <span id="active-node-pill" class="node-pill node-mac">MAC</span>
+            <span id="hdr-trigger-pill" class="hdr-meta-pill hdr-mention-pill hidden" title="단톡방 모드 — 일반 메시지는 사람끼리 대화하고 @nodeId / @orchestrator 멘션 시 AI가 응답합니다">💬 단톡방</span>
+            <span id="hdr-orch-pill" class="hdr-meta-pill hdr-orch-pill hidden" title="채널 설계자(Orchestrator)가 지정되어 있습니다">🧭 설계자</span>
             <button type="button" id="btn-hdr-auto-goal" class="hdr-auto-goal-pill hidden" title="오토 GOAL 켜짐 — 이 채널의 일반 메시지도 완료·독립 검증까지 자동 실행됩니다 (클릭하여 끄기)">
               <span class="auto-goal-dot" aria-hidden="true"></span>
               <span>GOAL ON</span>
@@ -161,9 +163,19 @@
             <button id="btn-handoff" class="icon-btn" title="컨텍스트 압축 핸드오프 — 다른 세션/모델로 인계 (/handoff)" aria-label="컨텍스트 압축 핸드오프">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M4 20L21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>
             </button>
-            <button id="btn-export-md" class="icon-btn" title="현재 채널 Markdown 내보내기" aria-label="Markdown 내보내기">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <button id="btn-share-qr" class="icon-btn" title="채널 초대 링크 · QR 공유" aria-label="공유 및 QR">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM20 14v3h-3M14 20h7"/></svg>
             </button>
+            <div class="export-anchor">
+              <button type="button" id="btn-export-md" class="icon-btn" title="현재 채널 내보내기 (Markdown / JSON)" aria-label="내보내기">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              </button>
+              <div id="export-popover" class="export-popover hidden" role="menu" aria-label="내보내기 형식 선택">
+                <button type="button" class="export-menu-item" data-export-fmt="md">📄 Markdown 내보내기 (.md)</button>
+                <button type="button" class="export-menu-item" data-export-fmt="json">🧾 JSON 내보내기 (.json)</button>
+                <button type="button" class="export-menu-item" data-export-fmt="json-pins">📌 고정 메시지만 JSON (.json)</button>
+              </div>
+            </div>
             <div class="reading-anchor">
               <button type="button" id="btn-reading-prefs" class="icon-btn reading-trigger" title="읽기 설정 (테마 · 글자 크기 · 읽기 폭 · 효과)" aria-label="읽기 설정">
                 <span class="aa-glyph" aria-hidden="true">Aa</span>
@@ -291,6 +303,7 @@
 
         <!-- Bottom Discord Composer -->
         <form id="composer-form" class="composer-wrap">
+          <div id="viewer-readonly-banner" class="viewer-readonly-banner hidden">👀 보기 전용(Viewer) 권한으로 참여 중입니다. 메시지를 보거나 내보낼 수 있지만 전송·업로드는 제한됩니다.</div>
           <div id="queue-tray" class="queue-tray hidden" aria-label="채팅 대기열"></div>
           <div id="draft"><div id="reply"></div></div>
           <div id="composer-box" class="composer-box">
@@ -436,6 +449,40 @@
                   <option value="off">꺼짐 (독립 블라인드 비교)</option>
                 </select>
               </label>
+              <label class="field">
+                <span>트리거 모드</span>
+                <select id="ins-trigger-mode">
+                  <option value="always">항상 AI 응답 (기본)</option>
+                  <option value="mention">💬 단톡방 · @멘션 시 AI 응답</option>
+                </select>
+              </label>
+              <div class="ins-orch-box">
+                <div class="ins-orch-head">
+                  <span>🧭 설계자 (Orchestrator) 지정</span>
+                  <button type="button" id="btn-ins-orch-clear" class="link-btn hidden">해제</button>
+                </div>
+                <label class="field">
+                  <span>설계자 노드</span>
+                  <select id="ins-orch-node">
+                    <option value="">지정 안 함</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>설계자 모델</span>
+                  <select id="ins-orch-model"></select>
+                </label>
+                <label class="field">
+                  <span>표시 라벨 (선택)</span>
+                  <input id="ins-orch-label" type="text" placeholder="예: Architect" maxlength="48" />
+                </label>
+                <label class="field">
+                  <span>역할 지침 (선택)</span>
+                  <textarea id="ins-orch-instructions" rows="2" placeholder="예: 계획을 세우고 워커 노드에 작업을 분배하세요."></textarea>
+                </label>
+                <div class="ins-orch-actions">
+                  <button type="button" id="btn-ins-orch-save" class="btn btn-secondary btn-sm">설계자 지정/저장</button>
+                </div>
+              </div>
               <label class="field">
                 <span>채널 주제</span>
                 <input id="ins-topic" type="text" placeholder="채널 설명" />
@@ -591,6 +638,16 @@
 
         <div class="setup-block">
           <div class="setup-block-head">
+            <strong>🌐 Hub Public Base URL (선택 · Reverse Proxy / Funnel / 커스텀 도메인)</strong>
+          </div>
+          <form id="hub-config-form" class="hub-config-row">
+            <input id="setup-public-base-url" type="text" placeholder="비워두면 Tailscale IP 자동 사용 (예: https://cord.example.com)" autocomplete="off" />
+            <button type="submit" class="btn btn-primary btn-sm">저장</button>
+          </form>
+        </div>
+
+        <div class="setup-block">
+          <div class="setup-block-head">
             <strong>🔌 MCP 클라이언트 원클릭 연결 (Claude · Codex · Cursor · Antigravity · Mixdog)</strong>
             <button type="button" class="btn btn-sm btn-secondary" data-copy-target="setup-mcp-snippet">복사</button>
           </div>
@@ -637,6 +694,60 @@ curl -fsSL https://antigravity.google/cli/install.sh | bash</pre>
           <div class="setup-block-head">
             <strong>⚙️ 노드 주소 / 기본 경로 설정</strong>
           </div>
+          <details id="add-node-details" class="add-node-details">
+            <summary class="btn btn-secondary btn-sm add-node-summary">+ 원격 노드 추가</summary>
+            <form id="add-node-form" class="add-node-form">
+              <div class="field-row">
+                <label class="field">
+                  <span>노드 ID (필수 · 소문자/숫자/-/_)</span>
+                  <input id="add-node-id" name="id" type="text" required placeholder="예: win-worker-2" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span>표시 이름 (Label)</span>
+                  <input id="add-node-label" name="label" type="text" placeholder="예: Windows Worker 2" autocomplete="off" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>약어 (Short)</span>
+                  <input id="add-node-short" name="short" type="text" maxlength="8" placeholder="예: WIN2" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span>OS</span>
+                  <select id="add-node-os" name="os">
+                    <option value="windows">windows</option>
+                    <option value="linux">linux</option>
+                    <option value="macos">macos</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Host (Tailscale / LAN IP)</span>
+                  <input id="add-node-host" name="host" type="text" placeholder="예: 100.64.0.21" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span>Port</span>
+                  <input id="add-node-port" name="port" type="number" value="4871" min="1" max="65535" />
+                </label>
+              </div>
+              <label class="field">
+                <span>기본 작업 경로 (defaultCwd)</span>
+                <input id="add-node-cwd" name="defaultCwd" type="text" placeholder="비워두면 OS 기본 경로 사용" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>태그 (쉼표 구분)</span>
+                <input id="add-node-tags" name="tags" type="text" placeholder="예: gpu, build, staging" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>메타데이터 (key=value, 줄바꿈 구분)</span>
+                <textarea id="add-node-meta" name="meta" rows="2" class="remote-node-meta-input" placeholder="region=ap-northeast&#10;role=worker"></textarea>
+              </label>
+              <div class="remote-node-actions">
+                <button type="submit" class="btn btn-primary btn-sm">원격 노드 추가</button>
+              </div>
+            </form>
+          </details>
           <div id="remote-node-cards" class="remote-node-cards"></div>
         </div>
       </div>
@@ -827,6 +938,89 @@ curl -fsSL https://antigravity.google/cli/install.sh | bash</pre>
           <button type="submit" id="btn-handoff-submit" class="btn btn-primary">📦 압축 후 타 세션으로 인계</button>
         </div>
       </form>
+    </dialog>
+
+    <!-- Modal: Share Channel / Hub Invite & QR -->
+    <dialog id="modal-share" class="modal-card modal-wide hidden" aria-labelledby="share-modal-title">
+      <div class="modal-head">
+        <div>
+          <h3 id="share-modal-title">🔗 초대 링크 · QR 공유</h3>
+          <div id="share-modal-sub" class="attach-preview-meta">특정 채널 또는 허브에 팀원·모바일을 안전하게 초대합니다.</div>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal aria-label="닫기">&times;</button>
+      </div>
+      <div class="modal-body share-modal-body">
+        <form id="share-invite-form" class="share-invite-form">
+          <div class="field-row">
+            <label class="field">
+              <span>접근 범위 (Scope)</span>
+              <select id="share-scope">
+                <option value="channel">현재 채널만 (권장)</option>
+                <option value="hub">전체 허브</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>권한 (Role)</span>
+              <select id="share-role">
+                <option value="member">참여자 (Member · 대화/업로드 가능)</option>
+                <option value="viewer">보기 전용 (Viewer · 읽기/내보내기만)</option>
+              </select>
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>기준 URL (Base URL)</span>
+              <select id="share-base-preset"></select>
+            </label>
+            <label class="field">
+              <span>직접 입력 / 확인</span>
+              <input id="share-base-url" type="text" placeholder="https://cord.example.com" autocomplete="off" />
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>기본 표시 이름 (선택)</span>
+              <input id="share-default-name" type="text" placeholder="예: Guest, Mobile" maxlength="48" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>만료 시간</span>
+              <select id="share-expiry">
+                <option value="24">24시간</option>
+                <option value="168" selected>7일</option>
+                <option value="0">무제한</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>최대 사용 횟수 (선택)</span>
+              <input id="share-max-uses" type="number" min="1" max="1000" placeholder="무제한" />
+            </label>
+          </div>
+          <div class="share-form-actions">
+            <button type="submit" id="btn-share-create" class="btn btn-primary btn-sm">초대 링크 · QR 생성</button>
+          </div>
+        </form>
+
+        <div id="share-qr-result" class="share-qr-card hidden">
+          <div id="share-qr-svg" class="share-qr-box" aria-label="초대 QR 코드"></div>
+          <div class="share-qr-meta">
+            <div class="share-qr-title">스마트폰 카메라로 스캔하거나 아래 링크를 복사해 공유하세요</div>
+            <pre id="share-join-url" class="code-box share-join-url"></pre>
+            <div class="share-qr-actions">
+              <button type="button" id="btn-share-copy" class="btn btn-primary btn-sm">링크 복사</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="share-active-section">
+          <div class="setup-block-head">
+            <strong>활성 초대 목록</strong>
+            <button type="button" id="btn-share-refresh" class="btn btn-secondary btn-sm">↻ 새로고침</button>
+          </div>
+          <div id="share-invite-list" class="share-invite-list">
+            <div class="codex-import-empty">초대 목록을 불러오는 중...</div>
+          </div>
+        </div>
+      </div>
     </dialog>
 
     <!-- Modal: Text/Code Attachment Preview -->

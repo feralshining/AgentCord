@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { DB_PATH, ensureDataDir } from './config.mjs';
 
@@ -128,6 +128,38 @@ export function normalizeServiceTier(value, fallback = 'default') {
   return fallback === 'fast' ? 'fast' : 'default';
 }
 
+export function normalizeTriggerMode(value, fallback = 'always') {
+  if (value == null || value === '') return fallback === 'mention' ? 'mention' : 'always';
+  const clean = String(value).trim().toLowerCase();
+  if (clean === 'mention' || clean === 'mentions' || clean === 'group') return 'mention';
+  if (clean === 'always' || clean === 'default') return 'always';
+  return fallback === 'mention' ? 'mention' : 'always';
+}
+
+export function normalizeOrchestrator(value) {
+  if (value === null || value === undefined || value === '' || value === false) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) return null;
+  const nodeId = String(value.nodeId || value.node || '').trim();
+  const model = String(value.model || '').trim();
+  if (!nodeId || !model) return null;
+  const out = {
+    nodeId,
+    model,
+  };
+  if (value.label !== undefined && value.label !== null) {
+    const label = String(value.label).trim().slice(0, 64);
+    if (label) out.label = label;
+  }
+  if (value.instructions !== undefined && value.instructions !== null) {
+    const instructions = String(value.instructions).trim().slice(0, 4000);
+    if (instructions) out.instructions = instructions;
+  }
+  if (value.autoRoute !== undefined) {
+    out.autoRoute = Boolean(value.autoRoute);
+  }
+  return out;
+}
+
 export class CordStore {
   constructor(dbPath = DB_PATH) {
     ensureDataDir();
@@ -205,6 +237,24 @@ export class CordStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_channel_queue_channel_pos ON channel_queue(channel_id, position, created_at);
+
+      CREATE TABLE IF NOT EXISTS channel_invites (
+        id TEXT PRIMARY KEY,
+        code TEXT NOT NULL UNIQUE,
+        channel_id TEXT REFERENCES channels(id) ON DELETE CASCADE,
+        scope TEXT NOT NULL DEFAULT 'channel',
+        role TEXT NOT NULL DEFAULT 'member',
+        label TEXT NOT NULL DEFAULT '',
+        default_author_name TEXT NOT NULL DEFAULT '',
+        expires_at INTEGER,
+        max_uses INTEGER,
+        use_count INTEGER NOT NULL DEFAULT 0,
+        revoked_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_channel_invites_code ON channel_invites(code);
+      CREATE INDEX IF NOT EXISTS idx_channel_invites_channel ON channel_invites(channel_id);
     `);
 
     // Safe forward migrations for existing cord.db files
@@ -215,6 +265,8 @@ export class CordStore {
     this._ensureColumn('channels', 'group_sync', 'INTEGER NOT NULL DEFAULT 1');
     this._ensureColumn('channels', 'model_seen_seq_json', "TEXT NOT NULL DEFAULT '{}'");
     this._ensureColumn('channels', 'pending_handoffs_json', "TEXT NOT NULL DEFAULT '[]'");
+    this._ensureColumn('channels', 'trigger_mode', "TEXT NOT NULL DEFAULT 'always'");
+    this._ensureColumn('channels', 'orchestrator_json', 'TEXT');
     this._ensureColumn('messages', 'model', 'TEXT');
     this._ensureColumn('messages', 'service_tier', 'TEXT');
     this._ensureColumn('messages', 'batch_id', 'TEXT');
@@ -319,6 +371,15 @@ export class CordStore {
       modelSeenSeq = {};
     }
 
+    let orchestrator = null;
+    if (row.orchestrator_json) {
+      try {
+        orchestrator = normalizeOrchestrator(JSON.parse(row.orchestrator_json));
+      } catch {
+        orchestrator = null;
+      }
+    }
+
     return {
       id: row.id,
       slug: row.slug,
@@ -333,6 +394,8 @@ export class CordStore {
       serviceTier: normalizeServiceTier(row.service_tier),
       autoGoal: Boolean(row.auto_goal),
       groupSync: row.group_sync !== 0,
+      triggerMode: normalizeTriggerMode(row.trigger_mode),
+      orchestrator,
       pendingHandoffs,
       sandbox: row.sandbox,
       approvalPolicy: row.approval_policy,
@@ -461,6 +524,8 @@ export class CordStore {
     serviceTier = 'default',
     autoGoal = false,
     groupSync = true,
+    triggerMode = 'always',
+    orchestrator = null,
     sandbox,
     approvalPolicy,
     topic = '',
@@ -477,12 +542,14 @@ export class CordStore {
     const normalizedModels = normalizeModels(models?.length ? models : model);
     const primaryModel = normalizedModels[0];
     const normalizedTier = normalizeServiceTier(serviceTier);
+    const normalizedTrigger = normalizeTriggerMode(triggerMode);
+    const normalizedOrch = normalizeOrchestrator(orchestrator);
     this.db
       .prepare(
         `
         INSERT INTO channels (
-          id, slug, name, node_id, cwd, model, models_json, model_threads_json, model_seen_seq_json, effort, service_tier, auto_goal, group_sync, sandbox, approval_policy, thread_id, topic, archived, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)
+          id, slug, name, node_id, cwd, model, models_json, model_threads_json, model_seen_seq_json, effort, service_tier, auto_goal, group_sync, trigger_mode, orchestrator_json, sandbox, approval_policy, thread_id, topic, archived, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)
       `
       )
       .run(
@@ -497,6 +564,8 @@ export class CordStore {
         normalizedTier,
         autoGoal ? 1 : 0,
         groupSync === false ? 0 : 1,
+        normalizedTrigger,
+        normalizedOrch ? JSON.stringify(normalizedOrch) : null,
         sandbox,
         approvalPolicy,
         topic,
@@ -537,6 +606,9 @@ export class CordStore {
     const nextModelSeenSeq =
       patch.modelSeenSeq !== undefined ? { ...(patch.modelSeenSeq || {}) } : { ...(current.modelSeenSeq || {}) };
 
+    const nextOrchestrator =
+      patch.orchestrator !== undefined ? normalizeOrchestrator(patch.orchestrator) : current.orchestrator;
+
     const next = {
       name: patch.name !== undefined ? String(patch.name).trim() || current.name : current.name,
       nodeId: patch.nodeId !== undefined ? patch.nodeId : current.nodeId,
@@ -554,6 +626,11 @@ export class CordStore {
             : current.serviceTier,
       autoGoal: patch.autoGoal !== undefined ? (patch.autoGoal ? 1 : 0) : current.autoGoal ? 1 : 0,
       groupSync: patch.groupSync !== undefined ? (patch.groupSync ? 1 : 0) : current.groupSync ? 1 : 0,
+      triggerMode:
+        patch.triggerMode !== undefined
+          ? normalizeTriggerMode(patch.triggerMode, current.triggerMode)
+          : current.triggerMode,
+      orchestratorJson: nextOrchestrator ? JSON.stringify(nextOrchestrator) : null,
       sandbox: patch.sandbox !== undefined ? patch.sandbox : current.sandbox,
       approvalPolicy: patch.approvalPolicy !== undefined ? patch.approvalPolicy : current.approvalPolicy,
       threadId: primaryThreadId,
@@ -566,7 +643,7 @@ export class CordStore {
         `
         UPDATE channels
         SET name = ?, node_id = ?, cwd = ?, model = ?, models_json = ?, model_threads_json = ?, model_seen_seq_json = ?,
-            effort = ?, service_tier = ?, auto_goal = ?, group_sync = ?, sandbox = ?, approval_policy = ?, thread_id = ?, topic = ?, archived = ?, updated_at = ?
+            effort = ?, service_tier = ?, auto_goal = ?, group_sync = ?, trigger_mode = ?, orchestrator_json = ?, sandbox = ?, approval_policy = ?, thread_id = ?, topic = ?, archived = ?, updated_at = ?
         WHERE id = ?
       `
       )
@@ -582,6 +659,8 @@ export class CordStore {
         next.serviceTier,
         next.autoGoal,
         next.groupSync,
+        next.triggerMode,
+        next.orchestratorJson,
         next.sandbox,
         next.approvalPolicy,
         next.threadId,
@@ -991,13 +1070,21 @@ export class CordStore {
     return this.getMessage(id);
   }
 
-  listMessages(channelId, { limit = 80, beforeSeq = null, query = null } = {}) {
-    const lim = Math.min(Math.max(Number(limit) || 80, 1), 300);
+  listMessages(channelId, { limit = 80, beforeSeq = null, sinceSeq = null, pinnedOnly = false, query = null, maxLimit = 300 } = {}) {
+    const cap = Math.min(Math.max(Number(maxLimit) || 300, 1), 1000);
+    const lim = Math.min(Math.max(Number(limit) || 80, 1), cap);
     const clauses = ['channel_id = ?'];
     const params = [channelId];
     if (beforeSeq != null) {
       clauses.push('seq < ?');
       params.push(Number(beforeSeq));
+    }
+    if (sinceSeq != null) {
+      clauses.push('seq >= ?');
+      params.push(Number(sinceSeq));
+    }
+    if (pinnedOnly) {
+      clauses.push('pinned = 1');
     }
     if (query && String(query).trim()) {
       clauses.push('(content LIKE ? OR author_name LIKE ? OR COALESCE(model, \'\') LIKE ?)');
@@ -1016,6 +1103,165 @@ export class CordStore {
       )
       .all(...params);
     return rows.reverse().map((r) => this._hydrateMessage(r));
+  }
+
+  _hydrateInvite(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      code: row.code,
+      channelId: row.channel_id || null,
+      scope: row.scope === 'hub' ? 'hub' : 'channel',
+      role: row.role || 'member',
+      label: row.label || '',
+      defaultAuthorName: row.default_author_name || '',
+      expiresAt: row.expires_at ?? null,
+      maxUses: row.max_uses ?? null,
+      useCount: Number(row.use_count || 0),
+      revokedAt: row.revoked_at ?? null,
+      createdAt: row.created_at,
+    };
+  }
+
+  createInvite({
+    channelId = null,
+    scope = 'channel',
+    role = 'member',
+    label = '',
+    defaultAuthorName = '',
+    expiresAt = null,
+    maxUses = null,
+    code = null,
+  } = {}) {
+    const cleanScope = scope === 'hub' ? 'hub' : 'channel';
+    const rawRole = String(role || 'member').trim().toLowerCase();
+    const cleanRole =
+      cleanScope === 'hub'
+        ? ['admin', 'member', 'viewer'].includes(rawRole)
+          ? rawRole
+          : 'member'
+        : rawRole === 'viewer'
+          ? 'viewer'
+          : 'member';
+
+    let cleanChannelId = null;
+    if (cleanScope === 'channel') {
+      if (!channelId) throw new Error('channelId is required for channel-scoped invite');
+      const ch = this.getChannel(channelId);
+      if (!ch) throw new Error(`Channel not found: ${channelId}`);
+      cleanChannelId = ch.id;
+    }
+
+    const cleanCode = code ? String(code).trim() : randomBytes(12).toString('base64url');
+    const cleanLabel = String(label || '').trim().slice(0, 80);
+    const cleanDefaultAuthor = String(defaultAuthorName || '').trim().slice(0, 48);
+    const cleanExpiresAt =
+      expiresAt != null && Number.isFinite(Number(expiresAt)) && Number(expiresAt) > 0
+        ? Math.trunc(Number(expiresAt))
+        : null;
+    const cleanMaxUses =
+      maxUses != null && Number.isFinite(Number(maxUses)) && Number(maxUses) > 0
+        ? Math.trunc(Number(maxUses))
+        : null;
+
+    const id = randomUUID();
+    const now = Date.now();
+    this.db
+      .prepare(
+        `
+        INSERT INTO channel_invites (
+          id, code, channel_id, scope, role, label, default_author_name,
+          expires_at, max_uses, use_count, revoked_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
+      `
+      )
+      .run(
+        id,
+        cleanCode,
+        cleanChannelId,
+        cleanScope,
+        cleanRole,
+        cleanLabel,
+        cleanDefaultAuthor,
+        cleanExpiresAt,
+        cleanMaxUses,
+        now
+      );
+    return this.getInviteById(id);
+  }
+
+  getInviteById(id) {
+    if (!id) return null;
+    const row = this.db.prepare('SELECT * FROM channel_invites WHERE id = ? LIMIT 1').get(id);
+    return this._hydrateInvite(row);
+  }
+
+  getInviteByCode(code) {
+    if (!code) return null;
+    const row = this.db.prepare('SELECT * FROM channel_invites WHERE code = ? LIMIT 1').get(String(code).trim());
+    return this._hydrateInvite(row);
+  }
+
+  listInvites({ channelId = null, includeRevoked = false } = {}) {
+    const clauses = [];
+    const params = [];
+    if (channelId) {
+      clauses.push('channel_id = ?');
+      params.push(channelId);
+    }
+    if (!includeRevoked) {
+      clauses.push('revoked_at IS NULL');
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM channel_invites ${where} ORDER BY created_at DESC`)
+      .all(...params);
+    return rows.map((r) => this._hydrateInvite(r));
+  }
+
+  incrementInviteUse(id) {
+    if (!id) return null;
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `
+        UPDATE channel_invites
+        SET use_count = use_count + 1
+        WHERE id = ?
+          AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > ?)
+          AND (max_uses IS NULL OR use_count < max_uses)
+      `
+      )
+      .run(id, now);
+    if (!res.changes) return null;
+    return this.getInviteById(id);
+  }
+
+  revokeInvite(id) {
+    const cur = this.getInviteById(id);
+    if (!cur) return null;
+    if (!cur.revokedAt) {
+      this.db.prepare('UPDATE channel_invites SET revoked_at = ? WHERE id = ?').run(Date.now(), id);
+    }
+    return this.getInviteById(id);
+  }
+
+  isInviteActive(id) {
+    const inv = this.getInviteById(id);
+    if (!inv) return false;
+    if (inv.revokedAt) return false;
+    if (inv.expiresAt && inv.expiresAt <= Date.now()) return false;
+    if (inv.maxUses != null && inv.useCount >= inv.maxUses) return false;
+    return true;
+  }
+
+  isInviteSessionValid(id) {
+    const inv = this.getInviteById(id);
+    if (!inv) return false;
+    if (inv.revokedAt) return false;
+    if (inv.expiresAt && inv.expiresAt <= Date.now()) return false;
+    return true;
   }
 
   getLatestModelTokenUsage(channelId, model) {

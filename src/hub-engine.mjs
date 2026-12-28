@@ -42,20 +42,68 @@ import {
   parseReviewTarget,
   RELAY_DONE_MARKER,
 } from './commands.mjs';
-import { sanitizeConfigForClient, saveConfig } from './config.mjs';
-import { computeTokenDelta, normalizeModels, normalizeServiceTier, normalizeTokenBucket } from './store.mjs';
+import {
+  normalizeNodeMeta,
+  normalizeNodeOs,
+  normalizeNodeTags,
+  normalizePublicBaseUrl,
+  sanitizeConfigForClient,
+  saveConfig,
+  validateNodeId,
+} from './config.mjs';
+import {
+  computeTokenDelta,
+  normalizeModels,
+  normalizeOrchestrator,
+  normalizeServiceTier,
+  normalizeTokenBucket,
+  normalizeTriggerMode,
+} from './store.mjs';
 
-function normalizeAuthor(authorKind, authorName) {
-  const kind = (authorKind || 'owner').toLowerCase();
-  if (kind === 'claude') return { authorId: 'claude', authorKind: 'claude', authorName: authorName || 'Claude' };
+function normalizeAuthor(authorKind, authorName, authorId = null) {
+  const kind = String(authorKind || 'owner').trim().toLowerCase();
+  if (kind === 'claude') return { authorId: authorId || 'claude', authorKind: 'claude', authorName: authorName || 'Claude' };
   if (kind === 'antigravity' || kind === 'anti') {
-    return { authorId: 'antigravity', authorKind: 'antigravity', authorName: authorName || 'Antigravity' };
+    return { authorId: authorId || 'antigravity', authorKind: 'antigravity', authorName: authorName || 'Antigravity' };
   }
   if (kind === 'codex-mcp' || kind === 'codex') {
-    return { authorId: 'codex-mcp', authorKind: 'codex-mcp', authorName: authorName || 'Codex' };
+    return { authorId: authorId || 'codex-mcp', authorKind: 'codex-mcp', authorName: authorName || 'Codex' };
   }
   if (kind === 'system') return { authorId: 'system', authorKind: 'system', authorName: authorName || 'System' };
+  if (kind === 'member' || kind === 'guest' || kind === 'viewer' || (authorId && authorId !== 'owner')) {
+    const cleanName = String(authorName || 'Member').trim().slice(0, 48) || 'Member';
+    const cleanId =
+      authorId && String(authorId).trim()
+        ? String(authorId).trim().slice(0, 64)
+        : `member-${cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'guest'}`;
+    return {
+      authorId: cleanId,
+      authorKind: kind === 'viewer' ? 'viewer' : 'member',
+      authorName: cleanName,
+    };
+  }
   return { authorId: 'owner', authorKind: 'owner', authorName: authorName || 'Owner' };
+}
+
+const MD_LINK_EXTRACT_RE = /(!?)\[([^\]]*)\]\((?:<([^>\n]+)>|([^)\s]+))\)/g;
+
+function extractMessageAttachments(content) {
+  const raw = String(content || '');
+  const out = [];
+  const seen = new Set();
+  for (const m of raw.matchAll(MD_LINK_EXTRACT_RE)) {
+    const isImage = m[1] === '!';
+    const label = String(m[2] || '').trim();
+    const url = String(m[3] || m[4] || '').trim();
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    out.push({
+      kind: isImage ? 'image' : /\.(mp4|mov|webm)(?:[?#]|$)/i.test(url) ? 'video' : 'link',
+      label,
+      url,
+    });
+  }
+  return out;
 }
 
 function normalizeModelId(modelId) {
@@ -218,20 +266,21 @@ export function buildCodexUserInput(text) {
 }
 
 export class HubEngine extends EventEmitter {
-  constructor({ config, store, logger = console, retryDelaysMs = [1500, 3500] }) {
+  constructor({ config, store, logger = console, retryDelaysMs = [1500, 3500], configPath = undefined }) {
     super();
     this.config = config;
+    this.configPath = configPath;
     this.store = store;
     this.log = logger;
     this.retryDelaysMs = Array.isArray(retryDelaysMs) ? retryDelaysMs : [1500, 3500];
 
     this.nodes = new Map(); // nodeId -> CodexNodeClient
     this.agyNodes = new Map(); // nodeId -> AntigravityNodeClient
-    this.activeTurns = new Map(); // `${channelId}:${model}` -> turnState
-    this.retryingTurns = new Map(); // `${channelId}:${model}` -> { channelId, model, attempt, maxRetries }
-    this.cancelledTurnKeys = new Set(); // `${channelId}:${model}` explicitly stopped by user/channel delete
-    this.threadToTurnKey = new Map(); // `${nodeId}:${threadId}` -> `${channelId}:${model}`
-    this.threadToMeta = new Map(); // `${nodeId}:${threadId}` -> { channelId, model }
+    this.activeTurns = new Map(); // `${channelId}:${nodeId}:${model}` -> turnState
+    this.retryingTurns = new Map(); // `${channelId}:${nodeId}:${model}` -> { channelId, nodeId, model, attempt, maxRetries }
+    this.cancelledTurnKeys = new Set(); // `${channelId}:${nodeId}:${model}` explicitly stopped by user/channel delete
+    this.threadToTurnKey = new Map(); // `${nodeId}:${threadId}` -> `${channelId}:${nodeId}:${model}`
+    this.threadToMeta = new Map(); // `${nodeId}:${threadId}` -> { channelId, nodeId, model }
     this.loadedThreads = new Set(); // `${nodeId}:${threadId}`
     this.pendingApprovals = new Map(); // approvalId -> entry
     this.presence = new Map(); // clientId -> { id, kind, name, lastSeen }
@@ -260,8 +309,22 @@ export class HubEngine extends EventEmitter {
     this._scheduleUsageRefresh(3500);
   }
 
-  _turnKey(channelId, model) {
-    return `${channelId}:${model}`;
+  _turnKey(channelId, model, nodeId = null) {
+    return `${channelId}:${nodeId || ''}:${model}`;
+  }
+
+  _threadStoreKey(ch, targetModel, targetNodeId = null) {
+    const execNodeId = targetNodeId || ch?.nodeId || '';
+    if (!execNodeId || execNodeId === ch?.nodeId) return targetModel;
+    return `${execNodeId}::${targetModel}`;
+  }
+
+  _parseThreadStoreKey(ch, key) {
+    const idx = String(key || '').indexOf('::');
+    if (idx > 0) {
+      return { nodeId: key.slice(0, idx), model: key.slice(idx + 2) };
+    }
+    return { nodeId: ch.nodeId, model: key };
   }
 
   _getChannelActiveTurns(channelId, { includeEphemeral = false } = {}) {
@@ -274,10 +337,20 @@ export class HubEngine extends EventEmitter {
     return out;
   }
 
+  _persistConfig() {
+    if (this.configPath === null) return;
+    if (typeof this.configPath === 'string' && this.configPath.trim()) {
+      saveConfig(this.config, this.configPath);
+      return;
+    }
+    saveConfig(this.config);
+  }
+
   _buildNodeSummary(id) {
     const codex = this.nodes.get(id);
     const agy = this.agyNodes.get(id);
     if (!codex) return null;
+    const cfg = this.config.nodes?.[id] || {};
     const base = codex.getSummary();
     const agySum = agy ? agy.getSummary() : { status: 'offline', version: null, lastError: null, models: [] };
     const activeCount = [...this.activeTurns.values()].filter((t) => t.nodeId === id && !t.ephemeral).length;
@@ -302,6 +375,10 @@ export class HubEngine extends EventEmitter {
 
     return {
       ...base,
+      os: cfg.os || base.os || normalizeNodeOs('', id),
+      short: cfg.short || base.short || id.slice(0, 4).toUpperCase(),
+      tags: Array.isArray(cfg.tags) ? cfg.tags : [],
+      meta: cfg.meta && typeof cfg.meta === 'object' ? cfg.meta : {},
       status: combinedStatus,
       codexStatus: base.status,
       codexModelsCount: codexModels.length,
@@ -314,60 +391,75 @@ export class HubEngine extends EventEmitter {
     };
   }
 
-  _initNodes() {
-    for (const [id, nodeCfg] of Object.entries(this.config.nodes)) {
-      const codexClient = new CodexNodeClient(nodeCfg, {
-        authToken: this.config.authToken,
-        hubPort: this.config.port,
-        enableCrossNodeMcp: nodeCfg.transport === 'stdio',
-        logger: this.log,
-      });
-      const agyClient = new AntigravityNodeClient(nodeCfg, {
-        authToken: this.config.authToken,
-        logger: this.log,
-      });
+  _attachNode(id, nodeCfg) {
+    const codexClient = new CodexNodeClient(nodeCfg, {
+      authToken: this.config.authToken,
+      hubPort: this.config.port,
+      enableCrossNodeMcp: nodeCfg.transport === 'stdio',
+      logger: this.log,
+    });
+    const agyClient = new AntigravityNodeClient(nodeCfg, {
+      authToken: this.config.authToken,
+      logger: this.log,
+    });
 
-      codexClient.on('status', (summary) => {
-        if (summary.status !== 'online') {
-          for (const key of [...this.loadedThreads]) {
-            if (key.startsWith(`${id}:`)) this.loadedThreads.delete(key);
-          }
-          // Fail in-flight Codex turns cleanly as transient transport errors so waiters never hang
-          if (summary.status === 'error' || summary.status === 'offline') {
-            const errMsg = `Node connection lost (${summary.lastError || summary.status})`;
-            const errInfo = classifyTurnError(errMsg);
-            for (const turn of [...this.activeTurns.values()]) {
-              if (turn.provider === 'codex' && turn.nodeId === id && !turn.settled) {
-                this._finalizeTurn(turn, 'failed', errMsg, errInfo);
-              }
+    codexClient.on('status', (summary) => {
+      if (this.nodes.get(id) !== codexClient) return;
+      if (summary.status !== 'online') {
+        for (const key of [...this.loadedThreads]) {
+          if (key.startsWith(`${id}:`)) this.loadedThreads.delete(key);
+        }
+        // Fail in-flight Codex turns cleanly as transient transport errors so waiters never hang
+        if (summary.status === 'error' || summary.status === 'offline') {
+          const errMsg = `Node connection lost (${summary.lastError || summary.status})`;
+          const errInfo = classifyTurnError(errMsg);
+          for (const turn of [...this.activeTurns.values()]) {
+            if (turn.provider === 'codex' && turn.nodeId === id && !turn.settled) {
+              this._finalizeTurn(turn, 'failed', errMsg, errInfo);
             }
           }
-        } else if (nodeCfg.transport === 'ws' && agyClient.status !== 'online') {
-          // Remote node came online -> probe remote agy models automatically
-          agyClient.refresh().catch(() => {});
         }
-        if (summary.status === 'online' && (!this.usageCache.providers?.codex?.available || Date.now() - this.usageCache.fetchedAt > 15_000)) {
-          this._scheduleUsageRefresh(1200, { force: true });
-        }
-        this._broadcast('node:status', this._buildNodeSummary(id));
-      });
-      codexClient.on('notification', (ev) => this._handleCodexNotification(ev));
-      codexClient.on('serverRequest', (req) => this._handleCodexServerRequest(req));
+      } else if (nodeCfg.transport === 'ws' && agyClient.status !== 'online') {
+        // Remote node came online -> probe remote agy models automatically
+        agyClient.refresh().catch(() => {});
+      }
+      if (summary.status === 'online' && (!this.usageCache.providers?.codex?.available || Date.now() - this.usageCache.fetchedAt > 15_000)) {
+        this._scheduleUsageRefresh(1200, { force: true });
+      }
+      const nextSum = this._buildNodeSummary(id);
+      if (nextSum) this._broadcast('node:status', nextSum);
+    });
+    codexClient.on('notification', (ev) => {
+      if (this.nodes.get(id) !== codexClient) return;
+      this._handleCodexNotification(ev);
+    });
+    codexClient.on('serverRequest', (req) => {
+      if (this.nodes.get(id) !== codexClient) return;
+      this._handleCodexServerRequest(req);
+    });
 
-      agyClient.on('status', (agySum) => {
-        if (agySum?.status === 'online') {
-          const p = this.usageCache.providers;
-          if (!p?.gemini?.available || !p?.claude?.available || Date.now() - this.usageCache.fetchedAt > 15_000) {
-            this._scheduleUsageRefresh(1000, { force: true });
-          }
+    agyClient.on('status', (agySum) => {
+      if (this.agyNodes.get(id) !== agyClient) return;
+      if (agySum?.status === 'online') {
+        const p = this.usageCache.providers;
+        if (!p?.gemini?.available || !p?.claude?.available || Date.now() - this.usageCache.fetchedAt > 15_000) {
+          this._scheduleUsageRefresh(1000, { force: true });
         }
-        this._broadcast('node:status', this._buildNodeSummary(id));
-      });
+      }
+      const nextSum = this._buildNodeSummary(id);
+      if (nextSum) this._broadcast('node:status', nextSum);
+    });
 
-      this.nodes.set(id, codexClient);
-      this.agyNodes.set(id, agyClient);
-      codexClient.start();
-      agyClient.start();
+    this.nodes.set(id, codexClient);
+    this.agyNodes.set(id, agyClient);
+    codexClient.start();
+    agyClient.start();
+    return { codexClient, agyClient };
+  }
+
+  _initNodes() {
+    for (const [id, nodeCfg] of Object.entries(this.config.nodes || {})) {
+      this._attachNode(id, nodeCfg);
     }
   }
 
@@ -486,20 +578,153 @@ export class HubEngine extends EventEmitter {
     ];
   }
 
-  updateNodeConfig(nodeId, patch) {
+  createNode(spec = {}) {
+    if (!spec || typeof spec !== 'object') {
+      throw new Error('Node specification object is required');
+    }
+    const id = validateNodeId(spec.id);
+    if (this.nodes.has(id) || this.config.nodes?.[id]) {
+      throw new Error(`Node "${id}" already exists`);
+    }
+    if (spec.transport !== undefined && spec.transport !== 'ws') {
+      throw new Error(`Unsupported transport "${spec.transport}". Dynamic nodes must use "ws" transport.`);
+    }
+    const os = normalizeNodeOs(spec.os, id, { strict: Boolean(spec.os && String(spec.os).trim()) });
+    const label = String(spec.label || id).trim() || id;
+    const defaultShort = id.slice(0, 4).toUpperCase();
+    const short = String(spec.short || defaultShort).trim().slice(0, 8).toUpperCase() || defaultShort;
+    const host = String(spec.host ?? '').trim();
+    const port =
+      spec.port !== undefined && spec.port !== '' && spec.port !== null ? Number(spec.port) : 4871;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`Invalid port "${spec.port}". Expected integer between 1 and 65535.`);
+    }
+    const defaultCwd =
+      spec.defaultCwd !== undefined && String(spec.defaultCwd).trim() !== ''
+        ? String(spec.defaultCwd).trim()
+        : os === 'windows'
+          ? 'C:\\Users\\Public'
+          : os === 'macos'
+            ? '~'
+            : '/home';
+    const enabled = spec.enabled !== undefined ? Boolean(spec.enabled) : Boolean(host);
+    const tags = normalizeNodeTags(spec.tags);
+    const meta = normalizeNodeMeta(spec.meta);
+
+    const nodeCfg = {
+      id,
+      label,
+      short,
+      os,
+      transport: 'ws',
+      host,
+      port,
+      defaultCwd,
+      enabled,
+      tags,
+      meta,
+    };
+
+    if (!this.config.nodes) this.config.nodes = {};
+    this.config.nodes[id] = nodeCfg;
+    this._persistConfig();
+    this._attachNode(id, nodeCfg);
+
+    const summary = this._buildNodeSummary(id);
+    this._broadcast('node:added', summary);
+    this._broadcast('node:status', summary);
+    return summary;
+  }
+
+  deleteNode(nodeId) {
+    const id = String(nodeId || '').trim();
+    const codex = this.nodes.get(id);
+    const nodeCfg = this.config.nodes?.[id];
+    if (!codex || !nodeCfg) {
+      throw new Error(`Unknown node "${nodeId}"`);
+    }
+    if (nodeCfg.transport === 'stdio') {
+      throw new Error(`Cannot delete local stdio node "${id}"`);
+    }
+    const active = [...this.activeTurns.values()].filter((t) => t.nodeId === id);
+    if (active.length > 0) {
+      throw new Error(`Cannot delete node "${id}" while ${active.length} active turn(s) are running`);
+    }
+
+    const agy = this.agyNodes.get(id);
+    this.nodes.delete(id);
+    this.agyNodes.delete(id);
+    codex.stop();
+    agy?.stop();
+
+    for (const key of [...this.loadedThreads]) {
+      if (key.startsWith(`${id}:`)) this.loadedThreads.delete(key);
+    }
+    for (const key of [...this.threadToTurnKey.keys()]) {
+      if (key.startsWith(`${id}:`)) this.threadToTurnKey.delete(key);
+    }
+    for (const key of [...this.threadToMeta.keys()]) {
+      if (key.startsWith(`${id}:`)) this.threadToMeta.delete(key);
+    }
+
+    delete this.config.nodes[id];
+    this._persistConfig();
+    this._broadcast('node:removed', { id });
+    return { ok: true, id };
+  }
+
+  updateNodeConfig(nodeId, patch = {}) {
     const codex = this.nodes.get(nodeId);
     const agy = this.agyNodes.get(nodeId);
-    if (!codex) throw new Error(`Unknown node "${nodeId}"`);
-    const allowed = ['label', 'host', 'port', 'codexBin', 'agyBin', 'defaultCwd', 'enabled'];
+    if (!codex || !this.config.nodes?.[nodeId]) throw new Error(`Unknown node "${nodeId}"`);
+    const allowed = ['label', 'short', 'os', 'host', 'port', 'codexBin', 'agyBin', 'defaultCwd', 'enabled', 'tags', 'meta'];
     const filtered = {};
     for (const k of allowed) {
-      if (patch[k] !== undefined) filtered[k] = patch[k];
+      if (patch[k] === undefined) continue;
+      if (k === 'label') {
+        const clean = String(patch.label).trim();
+        if (clean) filtered.label = clean;
+      } else if (k === 'short') {
+        const clean = String(patch.short).trim().slice(0, 8).toUpperCase();
+        if (clean) filtered.short = clean;
+      } else if (k === 'os') {
+        filtered.os = normalizeNodeOs(patch.os, nodeId, { strict: true });
+      } else if (k === 'host') {
+        filtered.host = String(patch.host ?? '').trim();
+      } else if (k === 'port') {
+        const port = Number(patch.port);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          throw new Error(`Invalid port "${patch.port}". Expected integer between 1 and 65535.`);
+        }
+        filtered.port = port;
+      } else if (k === 'codexBin' || k === 'agyBin' || k === 'defaultCwd') {
+        filtered[k] = String(patch[k] ?? '').trim();
+      } else if (k === 'enabled') {
+        filtered.enabled = Boolean(patch.enabled);
+      } else if (k === 'tags') {
+        filtered.tags = normalizeNodeTags(patch.tags);
+      } else if (k === 'meta') {
+        filtered.meta = normalizeNodeMeta(patch.meta);
+      }
     }
     this.config.nodes[nodeId] = { ...this.config.nodes[nodeId], ...filtered };
-    saveConfig(this.config);
+    this._persistConfig();
     codex.updateConfig(filtered);
     agy?.updateConfig(filtered);
     return this._buildNodeSummary(nodeId);
+  }
+
+  updateHubConfig(patch = {}) {
+    if (!patch || typeof patch !== 'object') {
+      throw new Error('Config patch object is required');
+    }
+    if (patch.publicBaseUrl !== undefined) {
+      this.config.publicBaseUrl = normalizePublicBaseUrl(patch.publicBaseUrl);
+    }
+    this._persistConfig();
+    const sanitized = sanitizeConfigForClient(this.config);
+    this._broadcast('config:update', sanitized);
+    return sanitized;
   }
 
   reconnectNode(nodeId) {
@@ -721,6 +946,7 @@ export class HubEngine extends EventEmitter {
     if (!ch) return null;
     const turns = this._getChannelActiveTurns(ch.id);
     const activeTurns = turns.map((t) => ({
+      nodeId: t.nodeId,
       model: t.model,
       provider: t.provider || 'codex',
       turnId: t.turnId,
@@ -788,6 +1014,28 @@ export class HubEngine extends EventEmitter {
     });
   }
 
+  _validateOrchestrator(raw) {
+    if (raw === null || raw === '' || raw === false) return null;
+    if (raw === undefined) return undefined;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('orchestrator must be an object or null');
+    }
+    const nodeId = String(raw.nodeId || raw.node || '').trim();
+    if (!nodeId || !this.nodes.has(nodeId)) {
+      throw new Error(`Unknown orchestrator node "${nodeId}"`);
+    }
+    const model = normalizeModelId(raw.model || this.config.defaults.model);
+    const normalized = normalizeOrchestrator({
+      nodeId,
+      model,
+      label: raw.label,
+      instructions: raw.instructions,
+      autoRoute: raw.autoRoute,
+    });
+    if (!normalized) throw new Error('Invalid orchestrator configuration');
+    return normalized;
+  }
+
   createChannel(input = {}) {
     const nodeId = input.nodeId && this.nodes.has(input.nodeId) ? input.nodeId : this._localNodeId();
     const nodeCfg = this.config.nodes[nodeId];
@@ -795,6 +1043,7 @@ export class HubEngine extends EventEmitter {
       input.models?.length ? input.models : input.model,
       this.config.defaults.model
     );
+    const validatedOrch = input.orchestrator !== undefined ? this._validateOrchestrator(input.orchestrator) : null;
     const ch = this.store.createChannel({
       name: input.name || `${nodeId}-room`,
       slug: input.slug,
@@ -808,6 +1057,8 @@ export class HubEngine extends EventEmitter {
       ),
       autoGoal: Boolean(input.autoGoal),
       groupSync: input.groupSync !== undefined ? Boolean(input.groupSync) : true,
+      triggerMode: normalizeTriggerMode(input.triggerMode),
+      orchestrator: validatedOrch,
       sandbox: input.sandbox || this.config.defaults.sandbox,
       approvalPolicy: input.approvalPolicy || this.config.defaults.approvalPolicy,
       topic: input.topic || '',
@@ -833,6 +1084,19 @@ export class HubEngine extends EventEmitter {
       );
       delete nextPatch.fast;
     }
+    if (patch.triggerMode !== undefined) {
+      nextPatch.triggerMode = normalizeTriggerMode(patch.triggerMode, ch.triggerMode);
+    }
+    if (patch.orchestrator !== undefined) {
+      nextPatch.orchestrator = this._validateOrchestrator(patch.orchestrator);
+      // Force thread/resume on next turn so updated orchestrator developerInstructions take effect cleanly
+      const targetOrch = nextPatch.orchestrator || ch.orchestrator;
+      if (targetOrch) {
+        const tKey = this._threadStoreKey(ch, targetOrch.model, targetOrch.nodeId);
+        const existingTid = ch.modelThreads?.[tKey];
+        if (existingTid) this.loadedThreads.delete(`${targetOrch.nodeId}:${existingTid}`);
+      }
+    }
     if (patch.nodeId && patch.nodeId !== ch.nodeId) {
       if (!this.nodes.has(patch.nodeId)) throw new Error(`Unknown node: ${patch.nodeId}`);
       nextPatch.threadId = null;
@@ -856,9 +1120,11 @@ export class HubEngine extends EventEmitter {
     this.stopRelay(ch.id, { silent: true });
     this.pausedQueues.delete(ch.id);
     this._clearDrainTimer(ch.id);
-    const agyClient = this.agyNodes.get(ch.nodeId);
-    for (const m of Object.keys(ch.modelThreads || {})) {
-      if (isAgyModelId(m)) agyClient?.killWorker(this._turnKey(ch.id, m));
+    for (const k of Object.keys(ch.modelThreads || {})) {
+      const { nodeId: tidNode, model: tidModel } = this._parseThreadStoreKey(ch, k);
+      if (isAgyModelId(tidModel)) {
+        this.agyNodes.get(tidNode)?.killWorker(this._turnKey(ch.id, tidModel, tidNode));
+      }
     }
     const ok = this.store.deleteChannel(ch.id);
     if (ok) this._broadcast('channel:delete', { id: ch.id });
@@ -886,8 +1152,12 @@ export class HubEngine extends EventEmitter {
         return;
       }
       if (!requestedNode || requestedNode === srcNode) {
+        const otherIds = Object.values(this.config.nodes || {})
+          .filter((n) => n.id !== srcNode)
+          .map((n) => `"${n.id}"`);
+        const availableHint = otherIds.length ? ` (available: ${otherIds.join(', ')})` : '';
         throw new Error(
-          `AgentCord recursion guard: worker on node "${srcNode}" cannot delegate to its own node "${srcNode}". Specify a remote target node (e.g. "win" or "linux").`
+          `AgentCord recursion guard: worker on node "${srcNode}" cannot delegate to its own node "${srcNode}". Specify a remote target node${availableHint}.`
         );
       }
       return;
@@ -903,25 +1173,119 @@ export class HubEngine extends EventEmitter {
     }
   }
 
-  _buildDeveloperInstructions(ch, nodeCfg) {
+  _buildDeveloperInstructions(ch, nodeCfg, { execNodeId = null, orchestratorRole = null } = {}) {
+    const activeNodeId = execNodeId || ch.nodeId;
     const base =
-      'You are collaborating in AgentCord with the owner, Claude, Antigravity, and peer models. Keep responses clear, structured, and concrete with verified file paths and command outputs. When sharing screenshots or generated images from this machine or the web, embed them with Markdown image syntax ![caption](absolute_path_or_url) so they render inline in chat. When sharing downloadable files or build artifacts (APK, ZIP, logs, patches, reports, etc.), link them with Markdown [filename](absolute_path) so the owner can download them directly.';
-    const remotePeers = Object.values(this.config.nodes || {}).filter((n) => n.enabled && n.id !== ch.nodeId);
+      'You are collaborating in AgentCord with participants, Claude, Antigravity, and peer models. Keep responses clear, structured, and concrete with verified file paths and command outputs. When sharing screenshots or generated images from this machine or the web, embed them with Markdown image syntax ![caption](absolute_path_or_url) so they render inline in chat. When sharing downloadable files or build artifacts (APK, ZIP, logs, patches, reports, etc.), link them with Markdown [filename](absolute_path) so participants can download them directly.';
+
+    if (orchestratorRole) {
+      const otherNodes = Object.values(this.config.nodes || {}).filter((n) => n.enabled && n.id !== activeNodeId);
+      const peerDesc = otherNodes
+        .map((n) => {
+          const details = [];
+          if (n.os) details.push(`os=${n.os}`);
+          if (n.defaultCwd) details.push(`defaultCwd=${n.defaultCwd}`);
+          if (Array.isArray(n.tags) && n.tags.length > 0) details.push(`tags=[${n.tags.join(', ')}]`);
+          const metaPairs = Object.entries(n.meta || {}).map(([k, v]) => `${k}=${v}`);
+          if (metaPairs.length > 0) details.push(`meta={${metaPairs.join(', ')}}`);
+          return `- "${n.id}" (${n.label}${details.length ? `; ${details.join('; ')}` : ''})`;
+        })
+        .join('\n');
+      const roleTitle = orchestratorRole.label ? ` (${orchestratorRole.label})` : '';
+      const peerBlock = peerDesc
+        ? `Available worker nodes you can coordinate or delegate to via AgentCord MCP (cord_nodes, cord_send, cord_read) or direct @<nodeId> instructions:\n${peerDesc}`
+        : 'No other enabled worker nodes are currently registered; coordinate directly within this channel.';
+      const customBlock = orchestratorRole.instructions ? `\nCustom orchestrator instructions:\n${orchestratorRole.instructions}` : '';
+      return (
+        `${base} ` +
+        `You are the designated Channel Orchestrator${roleTitle} for channel "#${ch.slug}", running on node "${activeNodeId}" (${nodeCfg?.label || activeNodeId}). ` +
+        `Plan work clearly, break tasks into verifiable steps, and coordinate worker nodes cleanly without conflicting edits.\n` +
+        `${peerBlock}${customBlock}`
+      );
+    }
+
+    const remotePeers = Object.values(this.config.nodes || {}).filter((n) => n.enabled && n.id !== activeNodeId);
     if (nodeCfg?.transport === 'stdio' && remotePeers.length > 0) {
+      const peerIds = remotePeers.map((n) => `"${n.id}"`).join('|');
       const peerDesc = remotePeers
-        .map((n) => `"${n.id}" (${n.label}${n.defaultCwd ? `, default cwd: ${n.defaultCwd}` : ''})`)
+        .map((n) => {
+          const details = [];
+          if (n.os) details.push(n.os);
+          if (n.defaultCwd) details.push(`default cwd: ${n.defaultCwd}`);
+          if (Array.isArray(n.tags) && n.tags.length > 0) details.push(`tags: ${n.tags.join(',')}`);
+          return `"${n.id}" (${n.label}${details.length ? `; ${details.join('; ')}` : ''})`;
+        })
         .join(', ');
       return (
         `${base} ` +
-        `You are running on local node "${ch.nodeId}". Available remote AgentCord nodes: ${peerDesc}. ` +
-        `Whenever a task needs to run on a remote machine (such as Windows "win" or Linux "linux"), NEVER use legacy agent-bridge, NEVER generate PowerShell/config repair scripts for agent-bridge, and NEVER send files via tailscale file to bootstrap another agent. ` +
-        `Instead, directly use the built-in AgentCord MCP tools: call cord_nodes to inspect live nodes/models, call cord_send(channel="<separate-remote-slug>", node="win"|"linux", cwd="...", model="...", effort="...", message="...") to execute directly on that remote node, and call cord_read(channel="...", wait_for_reply=true, after_seq=..., timeout_sec=120) if a long remote turn returns running_timeout. Never call cord_send targeting your own node ("${ch.nodeId}").`
+        `You are running on local node "${activeNodeId}". Available remote AgentCord nodes: ${peerDesc}. ` +
+        `Whenever a task needs to run on a remote machine, NEVER use legacy agent-bridge, NEVER generate PowerShell/config repair scripts for agent-bridge, and NEVER send files via tailscale file to bootstrap another agent. ` +
+        `Instead, directly use the built-in AgentCord MCP tools: call cord_nodes to inspect live nodes/models, call cord_send(channel="<separate-remote-slug>", node=${peerIds}, cwd="...", model="...", effort="...", message="...") to execute directly on that remote node, and call cord_read(channel="...", wait_for_reply=true, after_seq=..., timeout_sec=120) if a long remote turn returns running_timeout. Never call cord_send targeting your own node ("${activeNodeId}").`
       );
     }
     return (
       `${base} ` +
-      `You are executing directly on node "${ch.nodeId}" (${nodeCfg?.label || ch.nodeId}). Perform commands and file edits directly on this machine; never use legacy agent-bridge.`
+      `You are executing directly on node "${activeNodeId}" (${nodeCfg?.label || activeNodeId}). Perform commands and file edits directly on this machine; never use legacy agent-bridge.`
     );
+  }
+
+  _parseMessageMentions(text, ch) {
+    const raw = String(text || '');
+    const enabledNodes = Object.values(this.config.nodes || {}).filter((n) => n.enabled);
+    const enabledNodeMap = new Map(enabledNodes.map((n) => [n.id.toLowerCase(), n.id]));
+
+    const knownModels = new Map();
+    for (const m of ch?.models || []) {
+      knownModels.set(String(m).toLowerCase(), m);
+    }
+    for (const entry of this.getModelCatalog(ch?.nodeId || null)) {
+      if (entry?.id) knownModels.set(String(entry.id).toLowerCase(), entry.id);
+    }
+
+    const mentionedNodeIds = [];
+    const seenNodes = new Set();
+    const mentionedModels = [];
+    const seenModels = new Set();
+    let hasAll = false;
+    let hasOrchestrator = false;
+
+    const re = /(?:^|[\s([{"'`])@([a-zA-Z0-9][a-zA-Z0-9._:-]{0,63})/g;
+    for (const m of raw.matchAll(re)) {
+      const token = String(m[1] || '').replace(/[.,!?;:]+$/, '');
+      const lower = token.toLowerCase();
+      if (!lower) continue;
+      if (lower === 'all') {
+        hasAll = true;
+        continue;
+      }
+      if (lower === 'orchestrator') {
+        hasOrchestrator = true;
+        continue;
+      }
+      if (enabledNodeMap.has(lower)) {
+        const realId = enabledNodeMap.get(lower);
+        if (!seenNodes.has(realId)) {
+          seenNodes.add(realId);
+          mentionedNodeIds.push(realId);
+        }
+        continue;
+      }
+      if (knownModels.has(lower)) {
+        const realModel = knownModels.get(lower);
+        if (!seenModels.has(realModel)) {
+          seenModels.add(realModel);
+          mentionedModels.push(realModel);
+        }
+      }
+    }
+
+    return {
+      mentionedNodeIds,
+      hasAll,
+      hasOrchestrator,
+      mentionedModels,
+      hasAnyMention: hasAll || hasOrchestrator || mentionedNodeIds.length > 0 || mentionedModels.length > 0,
+    };
   }
 
   resetChannelThread(idOrSlug, model = null, { workerNode = null } = {}) {
@@ -932,22 +1296,28 @@ export class HubEngine extends EventEmitter {
     const target = model ? normalizeModelId(model) : null;
     const threads = { ...(ch.modelThreads || {}) };
     const seenSeq = { ...(ch.modelSeenSeq || {}) };
-    const toClear = target ? [target] : [...new Set([...Object.keys(threads), ...Object.keys(seenSeq)])];
-    const agyClient = this.agyNodes.get(ch.nodeId);
+    const allKeys = [...new Set([...Object.keys(threads), ...Object.keys(seenSeq)])];
+    const toClear = target
+      ? allKeys.filter((k) => {
+          const parsed = this._parseThreadStoreKey(ch, k);
+          return k === target || parsed.model === target;
+        })
+      : allKeys;
 
-    for (const m of toClear) {
-      const tid = threads[m];
+    for (const k of toClear) {
+      const { nodeId: tidNode, model: tidModel } = this._parseThreadStoreKey(ch, k);
+      const tid = threads[k];
       if (tid) {
-        const key = `${ch.nodeId}:${tid}`;
+        const key = `${tidNode}:${tid}`;
         this.loadedThreads.delete(key);
         this.threadToTurnKey.delete(key);
         this.threadToMeta.delete(key);
       }
-      if (isAgyModelId(m)) {
-        agyClient?.killWorker(this._turnKey(ch.id, m));
+      if (isAgyModelId(tidModel)) {
+        this.agyNodes.get(tidNode)?.killWorker(this._turnKey(ch.id, tidModel, tidNode));
       }
-      delete threads[m];
-      delete seenSeq[m];
+      delete threads[k];
+      delete seenSeq[k];
     }
 
     if (!target) {
@@ -1047,10 +1417,10 @@ export class HubEngine extends EventEmitter {
     });
   }
 
-  postNote({ channelId, authorKind = 'owner', authorName, message, replyToId = null }) {
+  postNote({ channelId, authorKind = 'owner', authorName, authorId = null, message, replyToId = null }) {
     const ch = this.store.getChannel(channelId);
     if (!ch) throw new Error(`Channel not found: ${channelId}`);
-    const auth = normalizeAuthor(authorKind, authorName);
+    const auth = normalizeAuthor(authorKind, authorName, authorId);
     const msg = this.store.appendMessage({
       channelId: ch.id,
       ...auth,
@@ -1090,43 +1460,110 @@ export class HubEngine extends EventEmitter {
     return deleted;
   }
 
-  exportChannelMarkdown(idOrSlug) {
+  exportChannel(idOrSlug, { format = 'md', pinnedOnly = false, sinceSeq = null, limit = 200 } = {}) {
     const ch = this.store.getChannel(idOrSlug);
     if (!ch) throw new Error(`Channel not found: ${idOrSlug}`);
-    const msgs = this.store.listMessages(ch.id, { limit: 300 });
+    const lim = Math.min(Math.max(Number(limit) || 200, 1), 1000);
+    const cleanSince =
+      sinceSeq !== null && sinceSeq !== undefined && sinceSeq !== '' && Number.isFinite(Number(sinceSeq))
+        ? Math.trunc(Number(sinceSeq))
+        : null;
+    const msgs = this.store.listMessages(ch.id, {
+      limit: lim,
+      sinceSeq: cleanSince,
+      pinnedOnly: Boolean(pinnedOnly),
+      maxLimit: 1000,
+    });
+    const exportedAt = new Date().toISOString();
+    const channelMeta = {
+      id: ch.id,
+      slug: ch.slug,
+      name: ch.name,
+      nodeId: ch.nodeId,
+      triggerMode: ch.triggerMode || 'always',
+      orchestrator: ch.orchestrator || null,
+      models: ch.models,
+      effort: ch.effort,
+      serviceTier: ch.serviceTier,
+      sandbox: ch.sandbox,
+      approvalPolicy: ch.approvalPolicy,
+      cwd: ch.cwd,
+      topic: ch.topic || '',
+      exportedAt,
+    };
+
+    const exportedMessages = msgs.map((m) => ({
+      id: m.id,
+      seq: m.seq,
+      createdAt: m.createdAt,
+      authorId: m.authorId,
+      authorName: m.authorName,
+      authorKind: m.authorKind,
+      nodeId: m.nodeId || null,
+      model: m.model || null,
+      status: m.status,
+      pinned: Boolean(m.pinned),
+      reactions: m.reactions || {},
+      content: m.content || '',
+      activities: summarizeActivity(m.activities),
+      attachments: extractMessageAttachments(m.content),
+    }));
+
     const lines = [
       `# #${ch.name} (${ch.nodeId.toUpperCase()})`,
       '',
       `- Models: \`${ch.models.join('`, `')}\``,
+      `- Trigger Mode: \`${channelMeta.triggerMode}\`${ch.orchestrator ? ` | Orchestrator: \`${ch.orchestrator.nodeId} / ${ch.orchestrator.model}\`${ch.orchestrator.label ? ` (${ch.orchestrator.label})` : ''}` : ''}`,
       `- Effort: \`${ch.effort}\` | Fast: \`${ch.serviceTier === 'fast' ? 'ON' : 'OFF'}\` | Sandbox: \`${ch.sandbox}\` | Approval: \`${ch.approvalPolicy}\``,
       `- CWD: \`${ch.cwd}\``,
+      `- Exported At: \`${exportedAt}\`${pinnedOnly ? ' (Pinned Only)' : ''}`,
       '',
       '---',
       '',
     ];
-    for (const m of msgs) {
+    for (const m of exportedMessages) {
       const ts = new Date(m.createdAt).toLocaleString('ko-KR', { hour12: false });
-      const tag = m.model ? ` [${m.model}]` : '';
-      lines.push(`### ${m.authorName}${tag} · ${ts}`);
-      if (m.activities?.length) {
-        const { commands, files } = summarizeActivity(m.activities);
-        if (commands.length) {
-          lines.push(`> 실행 명령: ${commands.map((c) => `\`${c.command}\` (${c.status})`).join(', ')}`);
-        }
-        if (files.length) {
-          lines.push(`> 변경 파일: ${files.map((f) => `\`${f}\``).join(', ')}`);
-        }
+      const nodeTag = m.nodeId ? ` @${m.nodeId}` : '';
+      const modelTag = m.model ? ` [${m.model}]` : '';
+      const pinTag = m.pinned ? ' 📌' : '';
+      lines.push(`### ${m.authorName}${nodeTag}${modelTag}${pinTag} · #${m.seq} · ${ts}`);
+      if (m.activities?.commands?.length) {
+        lines.push(`> 실행 명령: ${m.activities.commands.map((c) => `\`${c.command}\` (${c.status})`).join(', ')}`);
+      }
+      if (m.activities?.files?.length) {
+        lines.push(`> 변경 파일: ${m.activities.files.map((f) => `\`${f}\``).join(', ')}`);
+      }
+      if (m.attachments?.length) {
+        lines.push(`> 첨부: ${m.attachments.map((a) => `[${a.label || a.kind}](${a.url})`).join(', ')}`);
+      }
+      const rxPairs = Object.entries(m.reactions || {})
+        .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
+        .map(([em, arr]) => `${em} ${arr.length}`);
+      if (rxPairs.length) {
+        lines.push(`> 반응: ${rxPairs.join(' · ')}`);
       }
       lines.push('', m.content || '(내용 없음)', '');
     }
-    return { channel: ch, markdown: lines.join('\n') };
+
+    return {
+      format: format === 'json' ? 'json' : 'md',
+      channel: channelMeta,
+      messages: exportedMessages,
+      markdown: lines.join('\n'),
+    };
+  }
+
+  exportChannelMarkdown(idOrSlug) {
+    const res = this.exportChannel(idOrSlug, { format: 'md', limit: 300 });
+    return { channel: res.channel, markdown: res.markdown };
   }
 
   // --- Provider 1: Codex App-Server Turn (with transient-only reconnect retry; NEVER retries policy blocks) ---
-  _computeGroupContextDelta(ch, priorMessages, targetModel, promptSeq, activeTargets = []) {
+  _computeGroupContextDelta(ch, priorMessages, targetModel, promptSeq, activeTargets = [], targetNodeId = null) {
     if (!ch || ch.groupSync === false) return '';
     const floorSeq = this.carryoverAfterSeq.get(ch.id) || 0;
-    const storedSeen = ch.modelSeenSeq?.[targetModel];
+    const seenKey = this._threadStoreKey(ch, targetModel, targetNodeId);
+    const storedSeen = ch.modelSeenSeq?.[seenKey];
     let afterSeq =
       storedSeen !== undefined && storedSeen !== null && storedSeen !== '' && Number.isFinite(Number(storedSeen))
         ? Number(storedSeen)
@@ -1134,9 +1571,15 @@ export class HubEngine extends EventEmitter {
 
     if (afterSeq == null) {
       // Legacy threads created before model_seen_seq existed: infer baseline from this model's last reply
+      const execNodeId = targetNodeId || ch.nodeId;
       const lastSelf = [...(priorMessages || [])]
         .reverse()
-        .find((m) => (m.authorKind === 'codex' || m.authorKind === 'agy') && m.model === targetModel);
+        .find(
+          (m) =>
+            (m.authorKind === 'codex' || m.authorKind === 'agy') &&
+            m.model === targetModel &&
+            (!m.nodeId || m.nodeId === execNodeId)
+        );
       if (lastSelf) {
         if (lastSelf.batchId) {
           const batchSeqs = (priorMessages || [])
@@ -1160,14 +1603,16 @@ export class HubEngine extends EventEmitter {
       participants,
       afterSeq,
       beforeSeq: promptSeq || Infinity,
-      hasMultipleModels: participants.length > 1,
+      hasMultipleModels: participants.length > 1 || Boolean(targetNodeId && targetNodeId !== ch.nodeId),
     });
   }
 
   async _executeCodexAttempt({
     ch,
     nodeClient,
+    targetNodeId = null,
     targetModel,
+    orchestratorRole = null,
     message,
     batchId,
     sandboxOverride = null,
@@ -1178,22 +1623,27 @@ export class HubEngine extends EventEmitter {
     seenSeq = null,
     goalObjective = null,
   }) {
-    const turnKey = this._turnKey(ch.id, targetModel);
-    const nodeCfg = this.config.nodes[ch.nodeId];
+    const execNodeId = targetNodeId || ch.nodeId;
+    const nodeCfg = this.config.nodes[execNodeId];
+    const execCwd = execNodeId === ch.nodeId ? ch.cwd : nodeCfg?.defaultCwd || ch.cwd;
+    const turnKey = this._turnKey(ch.id, targetModel, execNodeId);
+    const threadStoreKey = this._threadStoreKey(ch, targetModel, execNodeId);
     const effectiveSandbox = sandboxOverride || ch.sandbox;
     const effectiveEffort = clampEffortForModel(effortOverride || ch.effort, nodeClient.models, targetModel);
     const canonicalTier = normalizeServiceTier(ch.serviceTier);
     const effectiveServiceTier = resolveCodexServiceTier(canonicalTier, nodeClient.models, targetModel);
 
-    const developerInstructions = this._buildDeveloperInstructions(ch, nodeCfg);
-    let threadId = ch.modelThreads?.[targetModel] || (targetModel === ch.model ? ch.threadId : null);
+    const developerInstructions = this._buildDeveloperInstructions(ch, nodeCfg, { execNodeId, orchestratorRole });
+    let threadId =
+      ch.modelThreads?.[threadStoreKey] ||
+      (execNodeId === ch.nodeId && targetModel === ch.model ? ch.threadId : null);
     let isNewThread = false;
-    const threadKey = threadId ? `${ch.nodeId}:${threadId}` : null;
+    const threadKey = threadId ? `${execNodeId}:${threadId}` : null;
     if (threadId && !this.loadedThreads.has(threadKey)) {
       try {
         await nodeClient.request('thread/resume', {
           threadId,
-          cwd: ch.cwd,
+          cwd: execCwd,
           model: targetModel,
           serviceTier: effectiveServiceTier,
           sandbox: effectiveSandbox,
@@ -1216,7 +1666,7 @@ export class HubEngine extends EventEmitter {
     if (!threadId) {
       isNewThread = true;
       const started = await nodeClient.request('thread/start', {
-        cwd: ch.cwd,
+        cwd: execCwd,
         model: targetModel,
         serviceTier: effectiveServiceTier,
         sandbox: effectiveSandbox,
@@ -1225,8 +1675,8 @@ export class HubEngine extends EventEmitter {
       });
       threadId = started?.thread?.id;
       if (!threadId) throw new Error(`codex app-server did not return a thread id for ${targetModel}`);
-      this.store.setChannelModelThread(ch.id, targetModel, threadId);
-      this.loadedThreads.add(`${ch.nodeId}:${threadId}`);
+      this.store.setChannelModelThread(ch.id, threadStoreKey, threadId);
+      this.loadedThreads.add(`${execNodeId}:${threadId}`);
     }
 
     if (goalObjective) {
@@ -1240,16 +1690,20 @@ export class HubEngine extends EventEmitter {
     const groupDeltaPart = !isNewThread && groupDelta ? groupDelta : '';
     const finalMessage = `${handoffPrefix}${carryoverPart}${groupDeltaPart}${String(message || '')}`;
 
-    const nThreadKey = `${ch.nodeId}:${threadId}`;
+    const nThreadKey = `${execNodeId}:${threadId}`;
     this.threadToTurnKey.set(nThreadKey, turnKey);
-    this.threadToMeta.set(nThreadKey, { channelId: ch.id, model: targetModel });
+    this.threadToMeta.set(nThreadKey, { channelId: ch.id, nodeId: execNodeId, model: targetModel });
+
+    const authorDisplay = orchestratorRole
+      ? `${orchestratorRole.label || 'Orchestrator'} · ${nodeCfg.short}`
+      : `Codex · ${nodeCfg.short}`;
 
     const codexMsg = this.store.appendMessage({
       channelId: ch.id,
-      authorId: `codex-${ch.nodeId}-${targetModel}`,
-      authorName: `Codex · ${nodeCfg.short}`,
+      authorId: `codex-${execNodeId}-${targetModel}`,
+      authorName: authorDisplay,
       authorKind: 'codex',
-      nodeId: ch.nodeId,
+      nodeId: execNodeId,
       model: targetModel,
       serviceTier: canonicalTier,
       batchId,
@@ -1273,7 +1727,7 @@ export class HubEngine extends EventEmitter {
       provider: 'codex',
       turnKey,
       channelId: ch.id,
-      nodeId: ch.nodeId,
+      nodeId: execNodeId,
       model: targetModel,
       serviceTier: canonicalTier,
       authorId: codexMsg.authorId,
@@ -1299,7 +1753,7 @@ export class HubEngine extends EventEmitter {
     };
     this.activeTurns.set(turnKey, turnState);
     this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(ch.id)));
-    this._emitChannelTyping(ch.id, ch.nodeId);
+    this._emitChannelTyping(ch.id, execNodeId);
 
     try {
       let turnRes = null;
@@ -1318,16 +1772,16 @@ export class HubEngine extends EventEmitter {
         turnRes = await nodeClient.request('turn/start', {
           threadId,
           input: buildCodexUserInput(finalMessage),
-          cwd: ch.cwd,
+          cwd: execCwd,
           model: targetModel,
           serviceTier: effectiveServiceTier,
           effort: effectiveEffort,
           approvalPolicy: ch.approvalPolicy,
-          sandboxPolicy: sandboxModeToPolicy(effectiveSandbox, ch.cwd),
+          sandboxPolicy: sandboxModeToPolicy(effectiveSandbox, execCwd),
         });
       }
       if (seenSeq != null) {
-        this.store.setChannelModelSeenSeq(ch.id, targetModel, seenSeq);
+        this.store.setChannelModelSeenSeq(ch.id, threadStoreKey, seenSeq);
       }
       if (turnRes?.turn?.id && !turnState.turnId) {
         turnState.turnId = turnRes.turn.id;
@@ -1342,8 +1796,9 @@ export class HubEngine extends EventEmitter {
   }
 
   async _runSingleCodexTurn(opts) {
-    const { ch, nodeClient, targetModel, wait, timeoutMs } = opts;
-    const turnKey = this._turnKey(ch.id, targetModel);
+    const { ch, nodeClient, targetNodeId = null, targetModel, wait, timeoutMs } = opts;
+    const execNodeId = targetNodeId || ch.nodeId;
+    const turnKey = this._turnKey(ch.id, targetModel, execNodeId);
     this.cancelledTurnKeys.delete(turnKey);
 
     const first = await this._executeCodexAttempt(opts);
@@ -1368,6 +1823,7 @@ export class HubEngine extends EventEmitter {
         const delayMs = this.retryDelaysMs[retryIdx] ?? 1500;
         this.retryingTurns.set(turnKey, {
           channelId: ch.id,
+          nodeId: execNodeId,
           model: targetModel,
           attempt: retryIdx + 1,
           maxRetries,
@@ -1438,6 +1894,7 @@ export class HubEngine extends EventEmitter {
     if (!wait) {
       chainPromise.catch(() => {});
       return {
+        nodeId: execNodeId,
         model: targetModel,
         provider: 'codex',
         status: 'running',
@@ -1476,6 +1933,7 @@ export class HubEngine extends EventEmitter {
     clearTimeout(waitTimer);
 
     return {
+      nodeId: execNodeId,
       model: targetModel,
       provider: 'codex',
       status: settled.timedOut ? 'running_timeout' : settled.status,
@@ -1494,7 +1952,9 @@ export class HubEngine extends EventEmitter {
   async _runSingleAgyTurn({
     ch,
     agyClient,
+    targetNodeId = null,
     targetModel,
+    orchestratorRole = null,
     message,
     batchId,
     wait,
@@ -1506,22 +1966,33 @@ export class HubEngine extends EventEmitter {
     groupDelta = '',
     seenSeq = null,
   }) {
-    const turnKey = this._turnKey(ch.id, targetModel);
-    const nodeCfg = this.config.nodes[ch.nodeId];
+    const execNodeId = targetNodeId || ch.nodeId;
+    const nodeCfg = this.config.nodes[execNodeId];
+    const execCwd = execNodeId === ch.nodeId ? ch.cwd : nodeCfg?.defaultCwd || ch.cwd;
+    const turnKey = this._turnKey(ch.id, targetModel, execNodeId);
+    const threadStoreKey = this._threadStoreKey(ch, targetModel, execNodeId);
     const effectiveSandbox = sandboxOverride || ch.sandbox;
     const { slug: resolvedSlug } = resolveAgyModelSlug(targetModel, effortOverride || ch.effort, agyClient.models);
-    const existingConvId = ch.modelThreads?.[targetModel] || null;
+    const existingConvId = ch.modelThreads?.[threadStoreKey] || null;
     const handoffPrefix = this._consumePendingHandoffPrefix(ch.id, targetModel);
+    const orchestratorPrefix =
+      orchestratorRole && !existingConvId
+        ? `[ORCHESTRATOR CONTEXT]\n${this._buildDeveloperInstructions(ch, nodeCfg, { execNodeId, orchestratorRole })}\n\n`
+        : '';
     const carryoverPart = !existingConvId && historyCarryover ? historyCarryover : '';
     const groupDeltaPart = existingConvId && groupDelta ? groupDelta : '';
-    const finalMessage = `${handoffPrefix}${carryoverPart}${groupDeltaPart}${String(message || '')}`;
+    const finalMessage = `${orchestratorPrefix}${handoffPrefix}${carryoverPart}${groupDeltaPart}${String(message || '')}`;
+
+    const authorDisplay = orchestratorRole
+      ? `${orchestratorRole.label || 'Orchestrator'} · ${nodeCfg.short}`
+      : `Antigravity · ${nodeCfg.short}`;
 
     const agyMsg = this.store.appendMessage({
       channelId: ch.id,
-      authorId: `agy-${ch.nodeId}-${targetModel}`,
-      authorName: `Antigravity · ${nodeCfg.short}`,
+      authorId: `agy-${execNodeId}-${targetModel}`,
+      authorName: authorDisplay,
       authorKind: 'agy',
-      nodeId: ch.nodeId,
+      nodeId: execNodeId,
       model: targetModel,
       batchId,
       content: '',
@@ -1544,7 +2015,7 @@ export class HubEngine extends EventEmitter {
       provider: 'antigravity',
       turnKey,
       channelId: ch.id,
-      nodeId: ch.nodeId,
+      nodeId: execNodeId,
       model: targetModel,
       serviceTier: null,
       authorId: agyMsg.authorId,
@@ -1573,11 +2044,11 @@ export class HubEngine extends EventEmitter {
     };
     this.activeTurns.set(turnKey, turnState);
     this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(ch.id)));
-    this._emitChannelTyping(ch.id, ch.nodeId);
+    this._emitChannelTyping(ch.id, execNodeId);
 
     try {
       const worker = await agyClient.acquireWorker(turnKey, {
-        cwd: ch.cwd,
+        cwd: execCwd,
         modelSlug: resolvedSlug,
         conversationId: existingConvId,
         sandbox: effectiveSandbox !== 'danger-full-access',
@@ -1591,7 +2062,7 @@ export class HubEngine extends EventEmitter {
         const cid = ev.conversation_id || ev.step_update?.conversation_id || ev.result?.conversation_id;
         if (cid && cid !== turnState.threadId) {
           turnState.threadId = cid;
-          this.store.setChannelModelThread(ch.id, targetModel, cid);
+          this.store.setChannelModelThread(ch.id, threadStoreKey, cid);
         }
 
         if (ev.event === 'step_update' && ev.step_update) {
@@ -1702,7 +2173,7 @@ export class HubEngine extends EventEmitter {
       worker.on('exit', onExit);
       worker.sendPrompt(finalMessage);
       if (seenSeq != null) {
-        this.store.setChannelModelSeenSeq(ch.id, targetModel, seenSeq);
+        this.store.setChannelModelSeenSeq(ch.id, threadStoreKey, seenSeq);
       }
     } catch (err) {
       turnState.cleanupListeners?.();
@@ -1710,6 +2181,7 @@ export class HubEngine extends EventEmitter {
       const errInfo = classifyTurnError(errMsg);
       this._finalizeTurn(turnState, 'failed', errMsg, errInfo);
       return {
+        nodeId: execNodeId,
         model: targetModel,
         provider: 'antigravity',
         status: errInfo.category === 'policy_blocked' ? 'policy_blocked' : 'failed',
@@ -1730,6 +2202,7 @@ export class HubEngine extends EventEmitter {
   async _awaitTurnOutcome(turnState, messageId, wait, timeoutMs) {
     if (!wait) {
       return {
+        nodeId: turnState.nodeId,
         model: turnState.model,
         provider: turnState.provider,
         status: 'running',
@@ -1764,6 +2237,7 @@ export class HubEngine extends EventEmitter {
     clearTimeout(waitTimer);
 
     return {
+      nodeId: turnState.nodeId,
       model: turnState.model,
       provider: turnState.provider,
       status: outcome.timedOut ? 'running_timeout' : outcome.status,
@@ -1793,6 +2267,7 @@ export class HubEngine extends EventEmitter {
     approvalPolicy,
     authorKind = 'owner',
     authorName,
+    authorId = null,
     workerNode = null,
     message,
     mode = null,
@@ -1806,6 +2281,8 @@ export class HubEngine extends EventEmitter {
     steerIfBusy = false,
     queueIfBusy = false,
     noteOnly = false,
+    forceTrigger = false,
+    targetRole = null,
   }) {
     if (!noteOnly) {
       this._assertWorkerTargetAllowed({ workerNode, channel, node, action: 'send' });
@@ -1824,13 +2301,14 @@ export class HubEngine extends EventEmitter {
     });
 
     if (noteOnly) {
-      return this.postNote({ channelId: ch.id, authorKind, authorName, message, replyToId });
+      return this.postNote({ channelId: ch.id, authorKind, authorName, authorId, message, replyToId });
     }
 
     // Parse leading slash/skill invocation (/plan, /goal, /boost, /review, /grill-me, /debug, /teamwork, /tldr, /relay, /skill, $skill)
     let activeMode = normalizeMode(mode);
     let activeSkillName = skill ? String(skill).trim() : null;
     let promptBody = String(message || '').trim();
+    const mentions = this._parseMessageMentions(promptBody, ch);
     if (!activeMode && !activeSkillName) {
       const handoffSlash = /^\/handoff(?:\s+([\s\S]*))?$/i.exec(promptBody);
       if (handoffSlash) {
@@ -1862,16 +2340,45 @@ export class HubEngine extends EventEmitter {
       } else if (inv?.kind === 'skill') {
         activeSkillName = inv.skill;
         promptBody = inv.rest;
-      } else if (ch.autoGoal && promptBody) {
+      } else if (ch.autoGoal && promptBody && ch.triggerMode !== 'mention') {
         activeMode = 'goal';
       }
+    }
+
+    // Group-chat mention-only mode: plain human message without @mention or slash command saves to DB without triggering AI
+    const isSlashInvocation = Boolean(activeMode || activeSkillName);
+    if (
+      ch.triggerMode === 'mention' &&
+      !isSlashInvocation &&
+      !forceTrigger &&
+      !targetRole &&
+      !mentions.hasAnyMention
+    ) {
+      const auth = normalizeAuthor(authorKind, authorName, authorId);
+      const chatMsg = this.store.appendMessage({
+        channelId: ch.id,
+        ...auth,
+        replyToId,
+        content: String(message || ''),
+        status: 'completed',
+      });
+      const updatedChannel = this._enrichChannel(this.store.getChannel(ch.id));
+      this._broadcast('message:new', chatMsg);
+      this._broadcast('channel:upsert', updatedChannel);
+      return {
+        status: 'chat',
+        channel: updatedChannel,
+        promptMessage: chatMsg,
+        message: chatMsg,
+        content: '',
+      };
     }
 
     // Control subcommands for /goal stop | status and /relay stop
     if (activeMode === 'goal' && /^stop$/i.test(promptBody)) {
       const stopped = this.stopGoal(ch.id);
       if (this._getChannelActiveTurns(ch.id).length > 0) {
-        await this.interruptTurn({ channelId: ch.id, authorKind, authorName }).catch(() => {});
+        await this.interruptTurn({ channelId: ch.id, authorKind, authorName, authorId }).catch(() => {});
       }
       return {
         channel: this._enrichChannel(this.store.getChannel(ch.id)),
@@ -1907,7 +2414,7 @@ export class HubEngine extends EventEmitter {
     if (activeMode === 'relay' && /^stop$/i.test(promptBody)) {
       const stopped = this.stopRelay(ch.id);
       if (this._getChannelActiveTurns(ch.id).length > 0) {
-        await this.interruptTurn({ channelId: ch.id, authorKind, authorName }).catch(() => {});
+        await this.interruptTurn({ channelId: ch.id, authorKind, authorName, authorId }).catch(() => {});
       }
       return {
         channel: this._enrichChannel(this.store.getChannel(ch.id)),
@@ -1916,10 +2423,8 @@ export class HubEngine extends EventEmitter {
       };
     }
 
-    const targetModels = normalizeTargetModels(
-      Array.isArray(models) && models.length > 0 ? models : model ? [model] : ch.models,
-      ch.model
-    );
+    const explicitModels = Array.isArray(models) && models.length > 0 ? models : model ? [model] : null;
+    const targetModels = normalizeTargetModels(explicitModels || ch.models, ch.model);
 
     if (activeMode === 'goal' && !promptBody) {
       throw new Error('목표를 입력해 주세요. 예: /goal 모든 테스트 통과 및 문서 갱신');
@@ -1953,14 +2458,64 @@ export class HubEngine extends EventEmitter {
     }
 
     const effectiveTargets = activeMode === 'goal' ? [targetModels[0]] : targetModels;
-    const busyModels = effectiveTargets.filter((m) => this.activeTurns.has(this._turnKey(ch.id, m)));
+
+    // Build concrete execution plan: array of { nodeId, model, orchestratorRole }
+    const executionPlan = [];
+    const seenPlanKeys = new Set();
+    const pushTarget = (tNodeId, tModel, orchestratorRole = null) => {
+      const cleanModel = normalizeModelId(tModel);
+      const k = `${tNodeId}::${cleanModel}`;
+      if (seenPlanKeys.has(k)) return;
+      seenPlanKeys.add(k);
+      executionPlan.push({ nodeId: tNodeId, model: cleanModel, orchestratorRole });
+    };
+
+    const isOrchestratorRequested = targetRole === 'orchestrator' || mentions.hasOrchestrator;
+    if (activeMode === 'goal' || activeMode === 'relay') {
+      for (const m of effectiveTargets) pushTarget(ch.nodeId, m, null);
+    } else if (isOrchestratorRequested || mentions.hasAll || mentions.mentionedNodeIds.length > 0) {
+      if (isOrchestratorRequested) {
+        if (!ch.orchestrator) {
+          throw new Error(`Channel "#${ch.slug}" has no orchestrator configured`);
+        }
+        pushTarget(ch.orchestrator.nodeId, ch.orchestrator.model, ch.orchestrator);
+      }
+      if (mentions.hasAll) {
+        const enabledIds = Object.values(this.config.nodes || {})
+          .filter((n) => n.enabled)
+          .map((n) => n.id);
+        for (const nId of enabledIds) {
+          const m = explicitModels ? targetModels[0] : ch.model || this.config.defaults.model;
+          pushTarget(nId, m, null);
+        }
+      } else if (mentions.mentionedNodeIds.length > 0) {
+        for (const nId of mentions.mentionedNodeIds) {
+          const m = explicitModels ? targetModels[0] : ch.model || this.config.defaults.model;
+          pushTarget(nId, m, null);
+        }
+      }
+    } else if (mentions.mentionedModels.length > 0 && ch.triggerMode === 'mention') {
+      for (const m of mentions.mentionedModels) pushTarget(ch.nodeId, m, null);
+    } else if (
+      ch.orchestrator &&
+      ch.orchestrator.autoRoute !== false &&
+      !explicitModels &&
+      !isSlashInvocation
+    ) {
+      pushTarget(ch.orchestrator.nodeId, ch.orchestrator.model, ch.orchestrator);
+    } else {
+      for (const m of effectiveTargets) pushTarget(ch.nodeId, m, null);
+    }
+
+    const busyTargets = executionPlan.filter((t) => this.activeTurns.has(this._turnKey(ch.id, t.model, t.nodeId)));
     const loopRunning = this.activeGoals.has(ch.id) || this.activeRelays.has(ch.id);
-    if (busyModels.length > 0 || loopRunning) {
+    if (busyTargets.length > 0 || loopRunning) {
       if (queueIfBusy) {
         return this.enqueueMessage({
           channel: ch.id,
           authorKind,
           authorName,
+          authorId,
           message,
           replyToId,
           models: ephemeralModels ? targetModels : undefined,
@@ -1970,12 +2525,13 @@ export class HubEngine extends EventEmitter {
           skill,
         });
       }
-      if (steerIfBusy && busyModels.length > 0) {
+      if (steerIfBusy && busyTargets.length > 0) {
         return this.steerTurn({
           channelId: ch.id,
-          model: busyModels.length === 1 ? busyModels[0] : null,
+          model: busyTargets.length === 1 ? busyTargets[0].model : null,
           authorKind,
           authorName,
+          authorId,
           message,
         });
       }
@@ -1983,18 +2539,27 @@ export class HubEngine extends EventEmitter {
         throw new Error(`#${ch.slug} 채널에서 이미 GOAL 또는 RELAY 루프가 실행 중입니다. 대기열에 추가하거나 먼저 /stop 으로 중단하세요.`);
       }
       throw new Error(
-        `Channel "#${ch.slug}" already has running turn(s) for: ${busyModels.join(', ')}. Use cord_steer, queue_if_busy=true, or pick another model/channel.`
+        `Channel "#${ch.slug}" already has running turn(s) for: ${busyTargets.map((t) => `${t.nodeId}:${t.model}`).join(', ')}. Use cord_steer, queue_if_busy=true, or pick another model/channel.`
       );
     }
 
-    const codexClient = this.nodes.get(ch.nodeId);
-    const agyClient = this.agyNodes.get(ch.nodeId);
-    if (!codexClient) throw new Error(`Unknown node "${ch.nodeId}"`);
+    // Ensure every target node's required provider client is ready (in parallel)
+    const readinessChecks = new Map();
+    for (const t of executionPlan) {
+      if (isAgyModelId(t.model)) {
+        const agyClient = this.agyNodes.get(t.nodeId);
+        if (!agyClient) throw new Error(`Unknown node "${t.nodeId}"`);
+        readinessChecks.set(`agy:${t.nodeId}`, () => agyClient.ensureReady());
+      } else {
+        const codexClient = this.nodes.get(t.nodeId);
+        if (!codexClient) throw new Error(`Unknown node "${t.nodeId}"`);
+        readinessChecks.set(`codex:${t.nodeId}`, () => codexClient.ensureReady());
+      }
+    }
+    await Promise.all([...readinessChecks.values()].map((fn) => fn()));
 
-    const needsCodex = effectiveTargets.some((m) => !isAgyModelId(m));
-    const needsAgy = effectiveTargets.some((m) => isAgyModelId(m));
-    if (needsCodex) await codexClient.ensureReady();
-    if (needsAgy) await agyClient.ensureReady();
+    const primaryCodexClient = this.nodes.get(ch.nodeId);
+    const primaryAgyClient = this.agyNodes.get(ch.nodeId);
 
     // Snapshot prior channel messages BEFORE appending promptMsg so any model starting a
     // brand-new thread (e.g. model switch mid-channel) inherits channel continuity!
@@ -2018,7 +2583,7 @@ export class HubEngine extends EventEmitter {
     }
 
     // Append caller prompt ONCE (keeping display clean while enriching AI prompt)
-    const auth = normalizeAuthor(authorKind, authorName);
+    const auth = normalizeAuthor(authorKind, authorName, authorId);
     const promptMsg = this.store.appendMessage({
       channelId: ch.id,
       ...auth,
@@ -2060,8 +2625,8 @@ export class HubEngine extends EventEmitter {
       }
       return this._runGoalLoop({
         ch,
-        codexClient,
-        agyClient,
+        codexClient: primaryCodexClient,
+        agyClient: primaryAgyClient,
         targetModel: effectiveTargets[0],
         objective: finalObjective,
         replyPrefix,
@@ -2080,8 +2645,8 @@ export class HubEngine extends EventEmitter {
     if (activeMode === 'relay') {
       return this._runRelayLoop({
         ch,
-        codexClient,
-        agyClient,
+        codexClient: primaryCodexClient,
+        agyClient: primaryAgyClient,
         targetModels: effectiveTargets,
         topic: relayParsed.topic,
         replyPrefix,
@@ -2100,15 +2665,17 @@ export class HubEngine extends EventEmitter {
       activeMode === 'tldr'
         ? buildHistoryCarryover(priorMessages, { channelSlug: ch.slug, afterSeq: 0, maxMessages: 30, maxChars: 16_000 })
         : '';
-    const catalog = this.getModelCatalog(ch.nodeId);
     const sandboxOverride = activeMode === 'plan' || activeMode === 'review' || activeMode === 'grill' ? 'read-only' : null;
     const executionMode = activeMode === 'plan' || activeMode === 'review' ? 'plan' : null;
-    const batchId = effectiveTargets.length > 1 ? randomUUID() : null;
+    const batchId = executionPlan.length > 1 ? randomUUID() : null;
+    const activeTargetLabels = executionPlan.map((t) => (t.nodeId !== ch.nodeId ? `${t.nodeId}:${t.model}` : t.model));
 
-    // Fan out across Codex & Antigravity models in true parallel!
+    // Fan out across Codex & Antigravity models AND across nodes in true parallel!
     const replies = await Promise.all(
-      effectiveTargets.map((targetModel, idx) => {
+      executionPlan.map((planTarget, idx) => {
         const freshCh = this.store.getChannel(ch.id);
+        const { nodeId: targetNodeId, model: targetModel, orchestratorRole } = planTarget;
+        const catalog = this.getModelCatalog(targetNodeId);
         let modelPrompt = promptBody;
         if (resolvedSkill) {
           modelPrompt = buildSkillPrompt(resolvedSkill, promptBody);
@@ -2118,7 +2685,7 @@ export class HubEngine extends EventEmitter {
             userPrompt: promptBody,
             channel: freshCh,
             roleIndex: idx,
-            roleTotal: effectiveTargets.length,
+            roleTotal: executionPlan.length,
             reviewTarget,
             gitDiff,
             historyDigest: tldrDigest,
@@ -2130,13 +2697,22 @@ export class HubEngine extends EventEmitter {
         const groupDelta =
           activeMode === 'tldr'
             ? ''
-            : this._computeGroupContextDelta(freshCh, priorMessages, targetModel, promptMsg.seq, effectiveTargets);
+            : this._computeGroupContextDelta(
+                freshCh,
+                priorMessages,
+                targetModel,
+                promptMsg.seq,
+                activeTargetLabels,
+                targetNodeId
+              );
 
         if (isAgyModelId(targetModel)) {
           return this._runSingleAgyTurn({
             ch: freshCh,
-            agyClient,
+            agyClient: this.agyNodes.get(targetNodeId),
+            targetNodeId,
             targetModel,
+            orchestratorRole,
             message: effectivePrompt,
             batchId,
             wait,
@@ -2151,8 +2727,10 @@ export class HubEngine extends EventEmitter {
         }
         return this._runSingleCodexTurn({
           ch: freshCh,
-          nodeClient: codexClient,
+          nodeClient: this.nodes.get(targetNodeId),
+          targetNodeId,
           targetModel,
+          orchestratorRole,
           message: effectivePrompt,
           batchId,
           wait,
@@ -2178,6 +2756,7 @@ export class HubEngine extends EventEmitter {
         status: r.status,
         timedOut: r.timedOut,
         turnId: r.turnId,
+        nodeId: r.nodeId,
         model: r.model,
         provider: r.provider,
         content: r.content,
@@ -2206,7 +2785,7 @@ export class HubEngine extends EventEmitter {
     const combinedContent = replies
       .map(
         (r) =>
-          `### [${r.model}] (${r.status}${r.durationMs ? ` · ${(r.durationMs / 1000).toFixed(1)}s` : ''})\n${r.content || '(응답 없음)'}`
+          `### [${r.nodeId ? `${r.nodeId}:` : ''}${r.model}] (${r.status}${r.durationMs ? ` · ${(r.durationMs / 1000).toFixed(1)}s` : ''})\n${r.content || '(응답 없음)'}`
       )
       .join('\n\n---\n\n');
 
@@ -2219,7 +2798,8 @@ export class HubEngine extends EventEmitter {
       status: combinedStatus,
       timedOut: anyTimeout,
       turnId: replies[0]?.turnId || null,
-      models: targetModels,
+      models: executionPlan.map((t) => t.model),
+      nodes: [...new Set(executionPlan.map((t) => t.nodeId))],
       content: combinedContent,
       summary: {
         commands: replies.flatMap((r) => r.summary?.commands || []),
@@ -3986,6 +4566,7 @@ export class HubEngine extends EventEmitter {
     approvalPolicy,
     authorKind = 'owner',
     authorName,
+    authorId = null,
     message,
     mode = null,
     maxRounds = null,
@@ -4019,6 +4600,7 @@ export class HubEngine extends EventEmitter {
         channel: ch.id,
         authorKind,
         authorName,
+        authorId,
         message: text,
         replyToId,
         models: cleanModels.length > 0 ? cleanModels : undefined,
@@ -4031,7 +4613,7 @@ export class HubEngine extends EventEmitter {
       return { ...started, queued: false, startedImmediately: true };
     }
 
-    const auth = normalizeAuthor(authorKind, authorName);
+    const auth = normalizeAuthor(authorKind, authorName, authorId);
     const item = this.store.enqueueMessage({
       channelId: ch.id,
       ...auth,
@@ -4159,6 +4741,7 @@ export class HubEngine extends EventEmitter {
         channel: ch.id,
         authorKind: next.authorKind,
         authorName: next.authorName,
+        authorId: next.authorId,
         message: next.message,
         replyToId: next.replyToId || null,
         models: next.models?.length ? next.models : undefined,
@@ -4186,13 +4769,13 @@ export class HubEngine extends EventEmitter {
     }
   }
 
-  async steerTurn({ channelId, model = null, authorKind = 'owner', authorName, workerNode = null, message }) {
+  async steerTurn({ channelId, model = null, nodeId = null, authorKind = 'owner', authorName, authorId = null, workerNode = null, message }) {
     this._assertWorkerTargetAllowed({ workerNode, channel: channelId, action: 'steer' });
     const ch = this.store.getChannel(channelId);
     if (!ch) throw new Error(`Channel not found: ${channelId}`);
     const normModel = model ? normalizeModelId(model) : null;
     const targets = normModel
-      ? [this.activeTurns.get(this._turnKey(ch.id, normModel))].filter(Boolean)
+      ? this._getChannelActiveTurns(ch.id).filter((t) => t.model === normModel && (!nodeId || t.nodeId === nodeId))
       : this._getChannelActiveTurns(ch.id);
 
     const steerable = targets.filter((t) => Boolean(t.turnId));
@@ -4202,7 +4785,7 @@ export class HubEngine extends EventEmitter {
       );
     }
 
-    const auth = normalizeAuthor(authorKind, authorName);
+    const auth = normalizeAuthor(authorKind, authorName, authorId);
     const label = normModel ? `[STEER @${normModel}] ` : '[STEER] ';
     const steerMsg = this.store.appendMessage({
       channelId: ch.id,
@@ -4260,20 +4843,33 @@ export class HubEngine extends EventEmitter {
     };
   }
 
-  async interruptTurn({ channelId, model = null, authorKind = 'owner', authorName, workerNode = null }) {
+  async interruptTurn({ channelId, model = null, nodeId = null, authorKind = 'owner', authorName, authorId = null, workerNode = null }) {
     this._assertWorkerTargetAllowed({ workerNode, channel: channelId, action: 'interrupt' });
     const ch = this.store.getChannel(channelId);
     if (!ch) throw new Error(`Channel not found: ${channelId}`);
     const hadGoal = !model && this.stopGoal(ch.id, { silent: true });
     const hadRelay = !model && this.stopRelay(ch.id, { silent: true });
     const normModel = model ? normalizeModelId(model) : null;
+    const allActive = this._getChannelActiveTurns(ch.id);
     if (normModel) {
-      const k = this._turnKey(ch.id, normModel);
-      this.cancelledTurnKeys.add(k);
-      this.retryingTurns.delete(k);
+      const kPrimary = this._turnKey(ch.id, normModel, nodeId || ch.nodeId);
+      this.cancelledTurnKeys.add(kPrimary);
+      this.retryingTurns.delete(kPrimary);
+      for (const t of allActive) {
+        if (t.model === normModel && (!nodeId || t.nodeId === nodeId)) {
+          this.cancelledTurnKeys.add(t.turnKey);
+          this.retryingTurns.delete(t.turnKey);
+        }
+      }
+      for (const [k, r] of [...this.retryingTurns.entries()]) {
+        if (r.channelId === ch.id && r.model === normModel && (!nodeId || r.nodeId === nodeId)) {
+          this.cancelledTurnKeys.add(k);
+          this.retryingTurns.delete(k);
+        }
+      }
     } else {
-      for (const m of ch.models || [ch.model]) this.cancelledTurnKeys.add(this._turnKey(ch.id, m));
-      for (const t of this._getChannelActiveTurns(ch.id)) this.cancelledTurnKeys.add(t.turnKey);
+      for (const m of ch.models || [ch.model]) this.cancelledTurnKeys.add(this._turnKey(ch.id, m, ch.nodeId));
+      for (const t of allActive) this.cancelledTurnKeys.add(t.turnKey);
       for (const [k, r] of [...this.retryingTurns.entries()]) {
         if (r.channelId === ch.id) {
           this.cancelledTurnKeys.add(k);
@@ -4282,8 +4878,8 @@ export class HubEngine extends EventEmitter {
       }
     }
     const targets = normModel
-      ? [this.activeTurns.get(this._turnKey(ch.id, normModel))].filter(Boolean)
-      : this._getChannelActiveTurns(ch.id);
+      ? allActive.filter((t) => t.model === normModel && (!nodeId || t.nodeId === nodeId))
+      : allActive;
 
     if (!normModel && this.store.listQueue(ch.id).length > 0) {
       this.pausedQueues.add(ch.id);
@@ -4328,7 +4924,7 @@ export class HubEngine extends EventEmitter {
       }
     }
 
-    const auth = normalizeAuthor(authorKind, authorName);
+    const auth = normalizeAuthor(authorKind, authorName, authorId);
     this.postNote({
       channelId: ch.id,
       authorKind: 'system',
@@ -4870,7 +5466,7 @@ export class HubEngine extends EventEmitter {
     this._broadcast('approval:new', this._publicApproval(entry));
 
     if (channelId && model) {
-      const active = this.activeTurns.get(this._turnKey(channelId, model));
+      const active = this.activeTurns.get(this._turnKey(channelId, model, nodeId));
       if (active) {
         active.phase = '승인 대기 중...';
         this._emitLiveUpdate(active);

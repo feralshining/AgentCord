@@ -181,7 +181,7 @@ const TOOLS = [
   {
     name: 'cord_send',
     description:
-      'Send a message to one or multiple models in parallel across OpenAI Codex (e.g. gpt-5.3-codex, gpt-5, o3, ...) AND Antigravity (e.g. agy:gemini-2.5-pro, agy:gemini-2.5-flash, agy:claude-opus-4-6, agy:claude-sonnet-4-6) on mac, win, or linux inside a Discord-style live channel. Default wait=true returns reply(ies) directly.',
+      'Send a message to one or multiple models in parallel across OpenAI Codex (e.g. gpt-5.3-codex, gpt-5, o3, ...) AND Antigravity (e.g. agy:gemini-2.5-pro, agy:gemini-2.5-flash, agy:claude-opus-4-6, agy:claude-sonnet-4-6) on any configured execution node inside a Discord-style live channel. Default wait=true returns reply(ies) directly.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -195,8 +195,7 @@ const TOOLS = [
         },
         node: {
           type: 'string',
-          enum: ['mac', 'win', 'linux'],
-          description: 'Target execution node: mac, win, or linux (defaults to the Hub local node).',
+          description: 'Target execution node ID (run cord_nodes to list configured nodes; defaults to the Hub local node).',
         },
         cwd: { type: 'string', description: 'Working directory on the target node.' },
         model: { type: 'string', description: 'Single model override (e.g. "gpt-5.3-codex" or "agy:gemini-2.5-pro").' },
@@ -304,7 +303,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         channel: { type: 'string', description: 'Channel slug or ID. Omit to list channels.' },
-        node: { type: 'string', enum: ['mac', 'win', 'linux'], description: 'Optional node filter when listing channels.' },
+        node: { type: 'string', description: 'Optional node ID filter when listing channels.' },
         limit: { type: 'integer', description: 'Number of recent messages to fetch (default 15, max 50).' },
         query: { type: 'string', description: 'Optional text search filter within channel messages.' },
         wait_for_reply: {
@@ -325,13 +324,12 @@ const TOOLS = [
   {
     name: 'cord_nodes',
     description:
-      'List Mac, Windows, and Linux Codex node connectivity, latency, active turns, exact available models/efforts, pending approvals, and the Discord UI link.',
+      'List all configured Codex and Antigravity execution nodes (connectivity, OS, tags, metadata, latency, active turns, exact available models/efforts), pending approvals, and the UI link.',
     inputSchema: {
       type: 'object',
       properties: {
         reconnect: {
           type: 'string',
-          enum: ['mac', 'win', 'linux'],
           description: 'Optional node ID to trigger an immediate reconnect.',
         },
       },
@@ -368,7 +366,7 @@ const TOOLS = [
         },
         create_new: { type: 'boolean', description: 'Create a brand-new clean channel for the handoff.' },
         new_name: { type: 'string', description: 'Name for the new channel when create_new=true.' },
-        node: { type: 'string', enum: ['mac', 'win', 'linux'], description: 'Target node when creating a new channel.' },
+        node: { type: 'string', description: 'Target node ID when creating a new channel.' },
         cwd: { type: 'string', description: 'Target working directory when creating a new channel.' },
         model: { type: 'string', description: 'Target model ID when creating a new channel.' },
         models: { type: 'array', items: { type: 'string' }, description: 'Target model IDs when creating a new channel.' },
@@ -451,7 +449,7 @@ function formatSendResult(res) {
 
 const WORKER_INSTRUCTIONS = WORKER_NODE
   ? `You are an AgentCord worker running on node "${WORKER_NODE}". ` +
-    `You may directly delegate work to OTHER remote nodes (e.g. node="win" for DESKTOP-6NPKN25 or node="linux") via cord_send(channel="<separate-remote-slug>", node="win"|"linux", cwd="...", model="...", effort="...", message="..."), inspect nodes/models via cord_nodes, and wait for long remote turns with cord_read(channel="...", wait_for_reply=true, after_seq=..., timeout_sec=120). ` +
+    `You may directly delegate work to OTHER configured remote nodes via cord_send(channel="<separate-remote-slug>", node="<remote-node-id>", cwd="...", model="...", effort="...", message="..."), inspect nodes/models via cord_nodes, and wait for long remote turns with cord_read(channel="...", wait_for_reply=true, after_seq=..., timeout_sec=120). ` +
     `NEVER target your own node ("${WORKER_NODE}") or reuse an existing "${WORKER_NODE}" channel with cord_send/cord_steer (blocked by recursion guard). NEVER use legacy agent-bridge or send manual repair scripts.`
   : '';
 
@@ -461,7 +459,7 @@ const server = new Server(
     capabilities: { tools: {} },
     instructions:
       (WORKER_INSTRUCTIONS ? `${WORKER_INSTRUCTIONS} ` : '') +
-      `AgentCord connects ${clientName} directly to Codex (GPT) and Antigravity (Gemini, Claude) models across mac, win, and linux with persistent multi-turn threads and a live Discord-style UI at ${HUB_BASE}. ` +
+      `AgentCord connects ${clientName} directly to Codex (GPT) and Antigravity (Gemini, Claude) models across all configured execution nodes with persistent multi-turn threads and a live Discord-style UI at ${HUB_BASE}. ` +
       'For continuous multi-turn tiki-taka without dropping: keep sending to the same channel (threads persist per model, and switching models carries over channel history). ' +
       'For long turns or multi-round loops, cord_send defaults to a safe 120s chunk wait; if status="running" or "running_timeout", keep calling cord_read(channel, wait_for_reply=true, after_seq=..., timeout_sec=120) until running=false. ' +
       'Hub automatically reconnects/resumes transient network drops up to 2 times. If status="policy_blocked" (e.g. cyberPolicy/Daybreak), NEVER retry to bypass it — stop and report the preserved checkpoint to the user. ' +
@@ -491,7 +489,7 @@ async function assertWorkerDelegationAllowed(name, args) {
     if (existing) {
       if (existing.nodeId === WORKER_NODE) {
         throw new Error(
-          `AgentCord recursion guard: worker on node "${WORKER_NODE}" cannot send to or hijack existing "${WORKER_NODE}" channel "#${existing.slug}". Use a separate remote channel slug with node="win" or node="linux".`
+          `AgentCord recursion guard: worker on node "${WORKER_NODE}" cannot send to or hijack existing "${WORKER_NODE}" channel "#${existing.slug}". Use a separate remote channel slug with a different remote node ID.`
         );
       }
       if (requestedNode && requestedNode === WORKER_NODE) {
@@ -503,7 +501,7 @@ async function assertWorkerDelegationAllowed(name, args) {
     }
     if (!requestedNode || requestedNode === WORKER_NODE) {
       throw new Error(
-        `AgentCord recursion guard: worker on node "${WORKER_NODE}" cannot delegate to its own node "${WORKER_NODE}". Specify a remote target node (e.g. node="win" or node="linux") and a remote channel slug.`
+        `AgentCord recursion guard: worker on node "${WORKER_NODE}" cannot delegate to its own node "${WORKER_NODE}". Specify a different remote target node ID (run cord_nodes to inspect available nodes) and a remote channel slug.`
       );
     }
     return;
@@ -713,11 +711,21 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           : n.agyLastError
             ? `\n    antigravity (${n.agyStatus || 'offline'}): ${n.agyLastError}`
             : '';
+        const osPart = n.os ? ` · os=${n.os}` : '';
+        const tagsPart = Array.isArray(n.tags) && n.tags.length > 0 ? ` · tags=[${n.tags.join(', ')}]` : '';
+        const metaEntries = n.meta && typeof n.meta === 'object' ? Object.entries(n.meta) : [];
+        const metaPart =
+          metaEntries.length > 0
+            ? ` · meta={${metaEntries.map(([k, v]) => `${k}=${v}`).join(', ')}}`
+            : '';
         return (
           `- ${n.id} (${n.label}): ${n.status}` +
+          osPart +
           `${n.latencyMs != null ? ` · ${n.latencyMs}ms` : ''}` +
           ` · activeTurns=${n.activeTurns}` +
           ` · cwd=${n.defaultCwd}` +
+          tagsPart +
+          metaPart +
           `${n.lastError ? ` · err=${n.lastError}` : ''}${codexLine}${agyLine}`
         );
       });
@@ -727,12 +735,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             .map((a) => `  - ${a.id} [${a.nodeId}${a.model ? `/${a.model}` : ''}] ${a.kind}: ${a.command || a.reason || ''}`)
             .join('\n')
         : '';
+      const publicUiLine = boot.config.publicBaseUrl ? `\nPublic UI: ${boot.config.publicBaseUrl}` : '';
       return {
         content: [
           {
             type: 'text',
             text:
-              `AgentCord UI: ${HUB_BASE}\n` +
+              `AgentCord UI: ${HUB_BASE}${publicUiLine}\n` +
               `Tailscale UI: http://${boot.config.tailscaleIp}:${boot.config.port}\n` +
               `Nodes:\n${lines.join('\n')}${approvals}`,
           },

@@ -7,6 +7,13 @@ const EFFORT_SUFFIXES = ['low', 'medium', 'high', 'xhigh', 'max'];
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
 const IDLE_TTL_MS = 15 * 60 * 1000;
 
+function resolveBinSpawn(bin, args) {
+  if (process.platform === 'win32' && /\.(mjs|cjs|js)$/i.test(bin)) {
+    return { cmd: process.execPath, args: [bin, ...args] };
+  }
+  return { cmd: bin, args };
+}
+
 export function isAgyModelId(modelId) {
   const raw = String(modelId || '').trim().toLowerCase();
   return (
@@ -329,7 +336,8 @@ class WarmAgyWorker extends EventEmitter {
       if (this.sandbox) args.push('--sandbox');
       if (this.autoApprove && this.executionMode !== 'plan') args.push('--dangerously-skip-permissions');
 
-      const child = spawn(this.bin, args, {
+      const launch = resolveBinSpawn(this.bin, args);
+      const child = spawn(launch.cmd, launch.args, {
         cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
         env: { ...process.env },
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -540,13 +548,14 @@ export class AntigravityNodeClient extends EventEmitter {
 
     if (this.config.transport === 'stdio') {
       const bin = this.config.agyBin || 'agy';
-      if (bin.includes('/') && !existsSync(bin)) {
+      if ((bin.includes('/') || bin.includes('\\')) && !existsSync(bin)) {
         this.models = [];
         this._setStatus('offline', `agy 미설치 (${bin})`);
         return this.getSummary();
       }
       try {
-        const ver = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+        const verLaunch = resolveBinSpawn(bin, ['--version']);
+        const ver = spawnSync(verLaunch.cmd, verLaunch.args, { encoding: 'utf8', timeout: 5000 });
         if (ver.error || ver.status !== 0) {
           this.models = [];
           this._setStatus('offline', ver.error?.message || 'agy not available');
@@ -555,7 +564,8 @@ export class AntigravityNodeClient extends EventEmitter {
         this.version = (ver.stdout || '').trim().split('\n')[0] || 'unknown';
 
         const modelsOut = await new Promise((resolve, reject) => {
-          const proc = spawn(bin, ['models'], { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] });
+          const modelsLaunch = resolveBinSpawn(bin, ['models']);
+          const proc = spawn(modelsLaunch.cmd, modelsLaunch.args, { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] });
           let out = '';
           let err = '';
           const timer = setTimeout(() => {
@@ -679,7 +689,8 @@ export class AntigravityNodeClient extends EventEmitter {
     }
     const bin = this.config.agyBin || 'agy';
     return new Promise((resolve) => {
-      const proc = spawn(bin, ['conversations', 'compact', conversationId], {
+      const launch = resolveBinSpawn(bin, ['conversations', 'compact', conversationId]);
+      const proc = spawn(launch.cmd, launch.args, {
         env: { ...process.env },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -708,9 +719,10 @@ export class AntigravityNodeClient extends EventEmitter {
 
     if (this.config.transport === 'stdio') {
       const bin = this.config.agyBin || 'agy';
-      if (bin.includes('/') && !existsSync(bin)) return null;
+      if ((bin.includes('/') || bin.includes('\\')) && !existsSync(bin)) return null;
       const raw = await new Promise((resolve, reject) => {
-        const proc = spawn(bin, ['usage', '--json'], { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] });
+        const launch = resolveBinSpawn(bin, ['usage', '--json']);
+        const proc = spawn(launch.cmd, launch.args, { env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] });
         let out = '';
         let err = '';
         const timer = setTimeout(() => {
