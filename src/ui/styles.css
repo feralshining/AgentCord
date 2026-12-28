@@ -7517,3 +7517,265 @@ body[data-fx='on'] .tag-streaming::before {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+
+/* --- Multi-Node & Group Chat Identity Clarity Overhaul --- */
+.rail-node-icon {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  border: 1.5px solid color-mix(in srgb, var(--node-accent, #5865f2) 38%, transparent);
+}
+.rail-node-item.active .rail-node-icon,
+.rail-node-item:hover .rail-node-icon {
+  border-color: var(--node-accent, #5865f2);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--node-accent, #5865f2) 35%, transparent);
+}
+.rail-node-icon .os {
+  width: 17px;
+  height: 17px;
+}
+.rail-short-badge {
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.03em;
+  color: var(--node-accent, #e2e8f0);
+  max-width: 40px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mention-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px 7px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.mention-bar-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted, #949ba4);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mention-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--node-accent, #64748b) 42%, transparent);
+  background: color-mix(in srgb, var(--node-accent, #64748b) 11%, rgba(30, 31, 34, 0.85));
+  color: #f2f3f5;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: transform 0.1s ease, background 0.12s ease, border-color 0.12s ease;
+}
+.mention-chip:hover {
+  background: color-mix(in srgb, var(--node-accent, #64748b) 24%, rgba(30, 31, 34, 0.95));
+  border-color: var(--node-accent, #94a3b8);
+  transform: translateY(-1px);
+}
+.mention-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.mention-chip-short {
+  color: var(--node-accent, #93c5fd);
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+.mention-chip-owner {
+  color: #e5e7eb;
+  font-weight: 600;
+}
+.mention-chip small {
+  color: #9ca3af;
+  font-size: 10.5px;
+  font-weight: 500;
+}
+.mention-chip-orch {
+  --node-accent: #fbbf24;
+}
+.mention-chip-all {
+  --node-accent: #818cf8;
+}
+
+.node-id-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.25;
+  border: 1px solid color-mix(in srgb, var(--node-accent, #60a5fa) 48%, transparent);
+  background: color-mix(in srgb, var(--node-accent, #60a5fa) 16%, rgba(15, 23, 42, 0.65));
+  color: #f8fafc;
+  vertical-align: middle;
+}
+.node-id-pill .os {
+  width: 11px;
+  height: 11px;
+  color: var(--node-accent, #60a5fa);
+  flex-shrink: 0;
+}
+.node-id-pill strong {
+  color: var(--node-accent, #93c5fd);
+  font-weight: 800;
+  letter-spacing: 0.03em;
+}
+.node-id-pill-detail {
+  color: #d1d5db;
+  font-weight: 500;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.avatar-node-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.avatar-node-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  padding: 1px 4px;
+  border-radius: 5px;
+  font-size: 8px;
+  font-weight: 800;
+  line-height: 1.15;
+  color: #0b1020;
+  box-shadow: 0 0 0 1.5px var(--bg-chat, #313338);
+  letter-spacing: 0.02em;
+}
+.avatar-member {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 15px;
+  color: #fff;
+}
+.tag-member {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+}
+.tag-orch {
+  background: rgba(251, 191, 36, 0.2);
+  color: #fde68a;
+  border: 1px solid rgba(251, 191, 36, 0.42);
+}
+
+.msg-row.has-node-accent {
+  border-left: 2.5px solid color-mix(in srgb, var(--msg-node-accent, transparent) 55%, transparent);
+}
+
+.compare-node-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  margin: -10px -12px 8px;
+  border-radius: 8px 8px 0 0;
+  background: color-mix(in srgb, var(--node-accent, #60a5fa) 15%, rgba(15, 23, 42, 0.5));
+  border-bottom: 1px solid color-mix(in srgb, var(--node-accent, #60a5fa) 32%, transparent);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.compare-node-banner .os {
+  width: 13px;
+  height: 13px;
+  color: var(--node-accent, #93c5fd);
+}
+.compare-node-short {
+  color: var(--node-accent, #93c5fd);
+  font-weight: 800;
+  letter-spacing: 0.03em;
+}
+.compare-node-owner {
+  color: #f3f4f6;
+  font-weight: 700;
+}
+.compare-node-host {
+  color: #9ca3af;
+  font-size: 11px;
+}
+.compare-node-id {
+  margin-left: auto;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.28);
+  color: #cbd5e1;
+}
+
+.member-node-row {
+  gap: 8px;
+}
+.member-node-avatar {
+  border: 1.5px solid rgba(255, 255, 255, 0.14);
+}
+.member-node-short {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  margin-right: 4px;
+}
+.member-node-title {
+  font-weight: 600;
+}
+.member-node-handle {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-left: 4px;
+}
+.member-node-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.member-mention-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.member-mention-btn:hover {
+  background: rgba(88, 101, 242, 0.28);
+  border-color: rgba(129, 140, 248, 0.65);
+  color: #fff;
+}
+.member-orch-row {
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.24);
+  border-radius: 8px;
+  cursor: pointer;
+}

@@ -1401,6 +1401,156 @@ function nodeClass(nodeOrId) {
   return 'node-linux';
 }
 
+const NODE_ACCENT_PALETTE = [
+  '#38bdf8', // sky
+  '#f59e0b', // amber
+  '#f472b6', // pink
+  '#a78bfa', // violet
+  '#34d399', // emerald
+  '#fb7185', // rose
+  '#22d3ee', // cyan
+  '#facc15', // yellow
+];
+
+function hashStringIdx(str, mod) {
+  let h = 2166136261;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h) % mod;
+}
+
+function nodeAccentColor(nodeOrId) {
+  const id = typeof nodeOrId === 'object' ? String(nodeOrId?.id || '') : String(nodeOrId || '');
+  const low = id.toLowerCase();
+  if (low === 'mac') return '#a78bfa';
+  if (low === 'linux') return '#34d399';
+  if (low === 'win') return '#38bdf8';
+  return NODE_ACCENT_PALETTE[hashStringIdx(low, NODE_ACCENT_PALETTE.length)];
+}
+
+function nodeIdentityInfo(nodeOrId) {
+  const rawId = typeof nodeOrId === 'object' ? String(nodeOrId?.id || '') : String(nodeOrId || '');
+  const n = typeof nodeOrId === 'object' && nodeOrId ? nodeOrId : getNode(rawId);
+  const id = n?.id || rawId || 'node';
+  const short = (n?.short || id.slice(0, 4)).toUpperCase();
+  const meta = n?.meta && typeof n.meta === 'object' ? n.meta : {};
+  const owner = String(meta.owner || meta.user || '').trim();
+  const hostname = String(meta.hostname || meta.host || '').trim();
+  const label = String(n?.label || id).trim();
+  const primaryName = owner || label;
+  const color = nodeAccentColor(n || id);
+  const os = resolveNodeOs(n || id);
+  return { id, short, owner, hostname, label, primaryName, color, os, node: n };
+}
+
+function renderNodeIdentityPill(nodeId, { showDetail = true, compact = false } = {}) {
+  if (!nodeId) return '';
+  const info = nodeIdentityInfo(nodeId);
+  const detailText = showDetail
+    ? info.owner
+      ? info.hostname
+        ? `${info.owner} · ${info.hostname}`
+        : info.owner
+      : info.hostname || (info.label !== info.id ? info.label : `@${info.id}`)
+    : '';
+  return `<span class="node-id-pill ${compact ? 'compact' : ''}" style="--node-accent:${info.color}" title="${esc(`${info.label} (@${info.id})${info.owner ? ` · ${info.owner}` : ''}${info.hostname ? ` · ${info.hostname}` : ''}`)}">${osIcon(info.node || info.id)}<strong>${esc(info.short)}</strong>${detailText ? `<span class="node-id-pill-detail">${esc(detailText)}</span>` : ''}</span>`;
+}
+
+function personAvatarColor(name) {
+  const palette = ['#5865f2', '#10b981', '#f59e0b', '#ec4899', '#06b6d4', '#8b5cf6', '#ef4444'];
+  return palette[hashStringIdx(String(name || 'user').toLowerCase(), palette.length)];
+}
+
+function personInitial(name) {
+  const s = String(name || '').trim();
+  if (!s) return 'U';
+  return s.slice(0, 1).toUpperCase();
+}
+
+function insertQuickMention(handle) {
+  const input = $('composer-input');
+  if (!input || input.disabled) return;
+  const token = `@${String(handle || '').trim()}`;
+  if (!token || token === '@') return;
+  const cur = input.value || '';
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`, 'i').test(cur)) {
+    input.focus();
+    return;
+  }
+  const next = cur.trim().length === 0 ? `${token} ` : `${token} ${cur.replace(/^\s+/, '')}`;
+  input.value = next;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+  input.setSelectionRange(next.length, next.length);
+}
+
+function renderMentionQuickBar() {
+  const bar = $('mention-quick-bar');
+  if (!bar) return;
+  const ch = getActiveChannel();
+  const isViewer = state.me?.role === 'viewer';
+  if (!ch || isViewer) {
+    bar.classList.add('hidden');
+    return;
+  }
+  const enabledNodes = state.nodes.filter((n) => n.enabled !== false);
+  const hasOrch = Boolean(ch.orchestrator && ch.orchestrator.model);
+  const shouldShow = ch.triggerMode === 'mention' || hasOrch || enabledNodes.length > 1;
+  bar.classList.toggle('hidden', !shouldShow);
+  if (!shouldShow) return;
+
+  const chips = [];
+  if (hasOrch) {
+    const oInfo = nodeIdentityInfo(ch.orchestrator.nodeId);
+    const oLabel = ch.orchestrator.label || '설계자';
+    chips.push(
+      `<button type="button" class="mention-chip mention-chip-orch" data-quick-mention="orchestrator" title="지정 설계자 호출 (${esc(ch.orchestrator.nodeId)} / ${esc(ch.orchestrator.model)})">` +
+        `<span class="mention-chip-dot status-${esc(oInfo.node?.status || 'online')}"></span>` +
+        `<span>🧭 @orchestrator</span>` +
+        `<small>${esc(oLabel)} · ${esc(oInfo.short)}</small>` +
+      `</button>`
+    );
+  }
+  for (const n of enabledNodes) {
+    const info = nodeIdentityInfo(n);
+    const sub = info.owner || (info.hostname ? info.hostname : '');
+    const isChNode = n.id === ch.nodeId;
+    chips.push(
+      `<button type="button" class="mention-chip ${isChNode ? 'is-primary' : ''}" style="--node-accent:${info.color}" data-quick-mention="${esc(n.id)}" title="${esc(`${info.label} (@${n.id}) · ${n.status}${n.latencyMs != null ? ` · ${n.latencyMs}ms` : ''}`)}">` +
+        `<span class="mention-chip-dot status-${esc(n.status || 'offline')}"></span>` +
+        `<span class="mention-chip-short">${esc(info.short)}</span>` +
+        (sub ? `<span class="mention-chip-owner">${esc(sub)}</span>` : '') +
+        `<small>@${esc(n.id)}</small>` +
+      `</button>`
+    );
+  }
+  if (ch.triggerMode === 'mention' && enabledNodes.length > 1) {
+    chips.push(
+      `<button type="button" class="mention-chip mention-chip-all" data-quick-mention="all" title="활성화된 모든 노드 동시 호출">` +
+        `<span>⚡ @all</span>` +
+        `<small>${enabledNodes.length}대 전체</small>` +
+      `</button>`
+    );
+  }
+
+  const labelHtml =
+    ch.triggerMode === 'mention'
+      ? '<span class="mention-bar-label" title="그냥 입력하면 일반 채팅, 아래 칩을 클릭해 @멘션하면 해당 PC가 응답합니다">💬 클릭해서 호출:</span>'
+      : '<span class="mention-bar-label" title="다른 PC 노드를 바로 호출하려면 클릭하세요">🖥️ PC 호출:</span>';
+  const nextHtml = labelHtml + chips.join('');
+  if (bar.dataset.lastHtml !== nextHtml) {
+    bar.dataset.lastHtml = nextHtml;
+    bar.innerHTML = nextHtml;
+    bar.querySelectorAll('[data-quick-mention]').forEach((btn) => {
+      btn.addEventListener('click', () => insertQuickMention(btn.dataset.quickMention));
+    });
+  }
+}
+
 function parseNodeMetaText(rawText) {
   const out = {};
   for (const line of String(rawText || '').split(/\r?\n/)) {
@@ -1609,19 +1759,30 @@ function avatarMeta(msg) {
     };
   }
   if (isResponderKind(msg.authorKind)) {
+    const nInfo = msg.nodeId ? nodeIdentityInfo(msg.nodeId) : null;
+    const nodeDot = nInfo
+      ? `<span class="avatar-node-badge" style="background:${nInfo.color}" title="${esc(nInfo.label)}">${esc(nInfo.short.slice(0, 4))}</span>`
+      : '';
     return {
-      avatarHtml: modelAvatar(msg.model),
-      tag: '✓ APP',
+      avatarHtml: `<div class="avatar-node-wrap">${modelAvatar(msg.model)}${nodeDot}</div>`,
+      tag: 'APP',
       tagCls: 'app-tag',
       nameCls: '',
       accentColor: modelColor(msg.model),
     };
   }
+  const isSelf =
+    (state.me?.authorId && msg.authorId === state.me.authorId) ||
+    (!state.me && msg.authorKind === 'owner');
+  const displayName = msg.authorName || 'Owner';
+  const bg = personAvatarColor(displayName);
+  const initial = personInitial(displayName);
   return {
-    avatarHtml: '<div class="avatar avatar-owner">' + person + '</div>',
-    tag: 'YOU',
-    tagCls: 'tag-owner',
+    avatarHtml: `<div class="avatar avatar-member" style="background:${bg}">${esc(initial)}</div>`,
+    tag: isSelf ? 'YOU' : msg.authorKind === 'member' ? 'MEMBER' : 'OWNER',
+    tagCls: isSelf ? 'tag-owner' : 'tag-member',
     nameCls: 'author-owner',
+    accentColor: bg,
   };
 }
 
@@ -1659,12 +1820,15 @@ function renderRail() {
     .map((n) => {
       const active = state.activeNodeFilter === n.id ? 'active' : '';
       const dotCls = `status-${n.status}`;
+      const info = nodeIdentityInfo(n);
       const latency = n.latencyMs != null ? ` (${n.latencyMs}ms)` : '';
+      const ownerPart = info.owner ? ` · ${info.owner}` : '';
       return `
-        <button class="rail-item ${active}" data-node-filter="${esc(n.id)}" title="${esc(n.label)} · ${esc(n.status)}${esc(latency)}">
+        <button class="rail-item rail-node-item ${active}" data-node-filter="${esc(n.id)}" style="--node-accent:${info.color}" title="${esc(`${info.label}${ownerPart} (@${n.id}) · ${n.status}${latency}`)}">
           <span class="rail-pill"></span>
-          <span class="rail-icon">
+          <span class="rail-icon rail-node-icon">
             ${osIcon(n)}
+            <span class="rail-short-badge">${esc(info.short.slice(0, 4))}</span>
             <span class="rail-status-dot ${dotCls}"></span>
           </span>
         </button>
@@ -1951,8 +2115,11 @@ function renderHeaderAndInspector() {
 
   $('active-channel-name').textContent = ch.name;
   const pill = $('active-node-pill');
-  pill.textContent = n?.short || ch.nodeId.toUpperCase();
+  const activeNodeInfo = nodeIdentityInfo(ch.nodeId);
+  pill.textContent = activeNodeInfo.owner ? `${activeNodeInfo.short} · ${activeNodeInfo.owner}` : activeNodeInfo.short;
   pill.className = `node-pill ${nodeClass(ch.nodeId)}`;
+  pill.style.setProperty('--node-accent', activeNodeInfo.color);
+  renderMentionQuickBar();
   $('hdr-trigger-pill')?.classList.toggle('hidden', ch.triggerMode !== 'mention');
   const orchPill = $('hdr-orch-pill');
   if (orchPill) {
@@ -2763,14 +2930,26 @@ function renderSingleMessageHtml(msg, isGroupStart) {
   const meta = avatarMeta(msg);
   const { activitiesHtml, contentHtml, footerHtml } = renderMessageInnerHtml(msg);
   const nameStyle = meta.accentColor ? `style="color:${meta.accentColor}"` : '';
-  const roleCls = msg.authorKind === 'owner' ? 'msg-owner' : isResponderKind(msg.authorKind) ? 'msg-ai' : 'msg-mcp';
+  const isAi = isResponderKind(msg.authorKind);
+  const roleCls = msg.authorKind === 'owner' || msg.authorKind === 'member' ? 'msg-owner' : isAi ? 'msg-ai' : 'msg-mcp';
   const streamCls = msg.status === 'streaming' ? 'is-streaming' : '';
   const enterCls = state.recentNewMsgIds.has(msg.id) ? 'msg-enter' : '';
-  const rowStyle =
-    msg.status === 'streaming' && meta.accentColor ? `style="--stream-accent:${meta.accentColor}"` : '';
+  const ch = getActiveChannel();
+  const isOrchReply =
+    isAi &&
+    ch?.orchestrator &&
+    ((ch.orchestrator.label && String(msg.authorName || '').includes(ch.orchestrator.label)) ||
+      (msg.nodeId === ch.orchestrator.nodeId && msg.model === ch.orchestrator.model && ch.triggerMode === 'mention'));
+  const nodePillHtml = isAi && msg.nodeId ? renderNodeIdentityPill(msg.nodeId, { showDetail: true }) : '';
+  const orchTagHtml = isOrchReply ? '<span class="role-tag tag-orch">🧭 설계자</span>' : '';
+  const nodeAccent = isAi && msg.nodeId ? nodeAccentColor(msg.nodeId) : '';
+  const rowStyleParts = [];
+  if (msg.status === 'streaming' && meta.accentColor) rowStyleParts.push(`--stream-accent:${meta.accentColor}`);
+  if (nodeAccent) rowStyleParts.push(`--msg-node-accent:${nodeAccent}`);
+  const rowStyle = rowStyleParts.length ? `style="${rowStyleParts.join(';')}"` : '';
 
   return `
-    <article class="msg-row ${roleCls} ${streamCls} ${enterCls} ${msg.pinned ? 'pinned' : ''} ${isGroupStart ? 'msg-group-start' : ''}" data-msg-id="${esc(msg.id)}" ${rowStyle}>
+    <article class="msg-row ${roleCls} ${isAi && msg.nodeId ? 'has-node-accent' : ''} ${streamCls} ${enterCls} ${msg.pinned ? 'pinned' : ''} ${isGroupStart ? 'msg-group-start' : ''}" data-msg-id="${esc(msg.id)}" ${rowStyle}>
       ${renderHoverBarHtml(msg)}
       <div class="msg-avatar-col">
         ${isGroupStart ? meta.avatarHtml : `<span class="msg-compact-time">${fmtTime(msg.createdAt)}</span>`}
@@ -2779,7 +2958,9 @@ function renderSingleMessageHtml(msg, isGroupStart) {
         ${
           isGroupStart
             ? `<div class="msg-head">
+                ${nodePillHtml}
                 <span class="msg-author ${meta.nameCls}" ${nameStyle}>${esc(msg.authorName)}</span>
+                ${orchTagHtml}
                 <span class="role-tag ${meta.tagCls}">${esc(meta.tag)}</span>
                 ${msg.model ? badge(msg.model) : ''}
                 <span class="msg-status-slot">${renderStatusTagHtml(msg)}</span>
@@ -2797,19 +2978,35 @@ function renderSingleMessageHtml(msg, isGroupStart) {
 
 function renderCompareBatchHtml(batchId, msgs) {
   const layout = state.compareLayoutByBatch.get(batchId) || 'grid';
+  const uniqueNodes = [...new Set(msgs.map((m) => m.nodeId).filter(Boolean))];
+  const isMultiNode = uniqueNodes.length > 1;
+  const nodeShorts = uniqueNodes.map((id) => nodeIdentityInfo(id).short);
+
   const cards = msgs
     .map((msg) => {
-      const accent = modelColor(msg.model);
-
+      const modelAccent = modelColor(msg.model);
+      const nInfo = msg.nodeId ? nodeIdentityInfo(msg.nodeId) : null;
+      const accent = isMultiNode && nInfo ? nInfo.color : modelAccent;
       const displayTitle = modelDisplayLabel(msg.model, msg.nodeId) || msg.model || msg.authorName;
       const { activitiesHtml, contentHtml, footerHtml } = renderMessageInnerHtml(msg);
+      const nodeBannerHtml =
+        nInfo
+          ? `<div class="compare-node-banner" style="--node-accent:${nInfo.color}">
+              ${osIcon(nInfo.node || nInfo.id)}
+              <strong class="compare-node-short">${esc(nInfo.short)}</strong>
+              <span class="compare-node-owner">${esc(nInfo.owner || nInfo.label)}</span>
+              ${nInfo.hostname && nInfo.hostname !== nInfo.label ? `<span class="compare-node-host">${esc(nInfo.hostname)}</span>` : ''}
+              <code class="compare-node-id">@${esc(nInfo.id)}</code>
+            </div>`
+          : '';
       return `
-        <article class="compare-card ${msg.status === 'streaming' ? 'is-streaming' : ''} ${msg.pinned ? 'pinned' : ''}" data-msg-id="${esc(msg.id)}" style="border-top-color:${accent};--stream-accent:${accent}">
+        <article class="compare-card ${isMultiNode ? 'compare-card-multinode' : ''} ${msg.status === 'streaming' ? 'is-streaming' : ''} ${msg.pinned ? 'pinned' : ''}" data-msg-id="${esc(msg.id)}" style="border-top-color:${accent};--stream-accent:${accent}">
           ${renderHoverBarHtml(msg)}
+          ${nodeBannerHtml}
           <div class="msg-head">
             ${modelAvatar(msg.model, 'avatar-xs')}
-            <span class="msg-author" style="color:${accent};font-size:13.5px">${esc(displayTitle)}</span>
-            <span class="role-tag app-tag">✓ APP</span>${badge(msg.model)}<span class="msg-status-slot">${renderStatusTagHtml(msg)}</span>
+            <span class="msg-author" style="color:${modelAccent};font-size:13px">${esc(displayTitle)}</span>
+            ${badge(msg.model)}<span class="msg-status-slot">${renderStatusTagHtml(msg)}</span>
             <span class="msg-time">${fmtTime(msg.createdAt)}</span>
           </div>
           <div class="msg-activities-slot">${activitiesHtml}</div>
@@ -2820,12 +3017,15 @@ function renderCompareBatchHtml(batchId, msgs) {
     })
     .join('');
 
+  const batchTitle = isMultiNode ? '🖥️ 멀티 PC 병렬 응답' : '⚡ 병렬 비교';
+  const batchPill = isMultiNode ? `${uniqueNodes.length}개 노드 · ${nodeShorts.join(' · ')}` : `${msgs.length}개 모델`;
+
   return `
     <section class="compare-batch" data-batch-id="${esc(batchId)}">
       <div class="compare-batch-bar">
         <div class="compare-batch-title">
-          <span>⚡ 병렬 비교</span>
-          <span class="count-pill">${msgs.length}개 모델</span>
+          <span>${batchTitle}</span>
+          <span class="count-pill">${esc(batchPill)}</span>
         </div>
         <div class="compare-toggle-group">
           <button type="button" class="compare-toggle-btn ${layout === 'grid' ? 'active' : ''}" data-batch-layout="grid">나란히</button>
@@ -3720,8 +3920,10 @@ function tryAppendNewMessageToDom(msg, { forceScrollBottom = false } = {}) {
     resetGroup ||
     !prev ||
     msg.replyToId ||
+    prev.nodeId !== msg.nodeId ||
     prev.model !== msg.model ||
     prev.authorId !== msg.authorId ||
+    prev.authorName !== msg.authorName ||
     prev.authorKind === 'system' ||
     msg.authorKind === 'system' ||
     msg.createdAt - prev.createdAt > 5 * 60 * 1000;
@@ -3837,8 +4039,10 @@ function renderMessages({ forceScrollBottom = false, preserveAnchor = false } = 
     const groupStart =
       !prev ||
       m.replyToId ||
+      prev.nodeId !== m.nodeId ||
       prev.model !== m.model ||
       prev.authorId !== m.authorId ||
+      prev.authorName !== m.authorName ||
       prev.authorKind === 'system' ||
       m.authorKind === 'system' ||
       m.createdAt - prev.createdAt > 5 * 60 * 1000;
@@ -4030,9 +4234,33 @@ function renderMemberSidebar() {
     },
   ];
 
-  $('member-orchestrators').innerHTML = orchs
-    .map(
-      (o) => `
+  const ch = getActiveChannel();
+  const orchBannerHtml =
+    ch?.orchestrator && ch.orchestrator.model
+      ? (() => {
+          const oInfo = nodeIdentityInfo(ch.orchestrator.nodeId);
+          const oName = ch.orchestrator.label || '설계자';
+          return `
+            <div class="member-row member-orch-row" data-member-mention="orchestrator" title="클릭하여 @orchestrator 멘션 삽입">
+              <div class="member-avatar-wrap">
+                ${modelAvatar(ch.orchestrator.model, 'avatar-sm')}
+                <span class="member-dot status-${esc(oInfo.node?.status || 'online')}"></span>
+              </div>
+              <div class="member-info">
+                <div class="member-name">${esc(oName)} <span class="role-tag tag-orch">🧭 설계자</span></div>
+                <div class="member-sub">${esc(oInfo.short)} · ${esc(modelShortLabel(ch.orchestrator.model))} · @orchestrator</div>
+              </div>
+              <button type="button" class="member-mention-btn" data-member-mention="orchestrator" title="@orchestrator 입력">@</button>
+            </div>
+          `;
+        })()
+      : '';
+
+  $('member-orchestrators').innerHTML =
+    orchBannerHtml +
+    orchs
+      .map(
+        (o) => `
       <div class="member-row" data-kind="${esc(o.kind)}">
         <div class="member-avatar-wrap">
           ${o.avatarHtml}
@@ -4044,36 +4272,69 @@ function renderMemberSidebar() {
         </div>
       </div>
     `
-    )
-    .join('');
+      )
+      .join('');
+
+  $('member-orchestrators')
+    .querySelectorAll('[data-member-mention]')
+    .forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        insertQuickMention(el.dataset.memberMention);
+      });
+    });
 
   $('member-nodes').innerHTML = state.nodes
     .map((n) => {
+      const info = nodeIdentityInfo(n);
       const cCnt = n.codexModelsCount ?? 0;
       const aCnt = n.agyModelsCount ?? 0;
-      const sub =
+      const statusText =
         n.status === 'online'
-          ? `온라인${n.latencyMs != null ? ` · ${n.latencyMs}ms` : ''} · Codex ${cCnt} · AGY ${aCnt}`
+          ? `온라인${n.latencyMs != null ? ` · ${n.latencyMs}ms` : ''} · Codex ${cCnt}${aCnt ? ` · AGY ${aCnt}` : ''}`
           : n.lastError || n.status;
+      const hostSub = info.hostname && info.hostname !== info.primaryName ? `${info.hostname} · ` : '';
       return `
-        <div class="member-row" title="${esc(n.label)} — Codex: ${esc(n.codexStatus || n.status)} (${cCnt}), AGY: ${esc(n.agyStatus || 'offline')} (${aCnt})">
+        <div class="member-row member-node-row" style="--node-accent:${info.color}" title="${esc(`${info.label} (@${n.id}) — Codex: ${n.codexStatus || n.status} (${cCnt}), AGY: ${n.agyStatus || 'offline'} (${aCnt})`)}">
           <div class="member-avatar-wrap">
-            <div class="avatar avatar-sm">${osIcon(n)}</div>
+            <div class="avatar avatar-sm member-node-avatar" style="border-color:${info.color}">${osIcon(n)}</div>
             <span class="member-dot status-${esc(n.status)}"></span>
           </div>
           <div class="member-info">
-            <div class="member-name">${esc(shortNodeTitle(n))}</div>
-            <div class="member-sub">${esc(sub)}</div>
+            <div class="member-name">
+              <span class="member-node-short" style="background:color-mix(in srgb, ${info.color} 22%, transparent);color:${info.color}">${esc(info.short)}</span>
+              <span class="member-node-title">${esc(info.primaryName)}</span>
+              <code class="member-node-handle">@${esc(n.id)}</code>
+            </div>
+            <div class="member-sub">${esc(hostSub + statusText)}</div>
           </div>
-          ${
-            n.status !== 'online'
-              ? `<button type="button" class="icon-btn" data-reconnect-node="${esc(n.id)}" title="재연결">↻</button>`
-              : ''
-          }
+          <div class="member-node-actions">
+            ${
+              n.enabled !== false
+                ? `<button type="button" class="member-mention-btn" data-member-mention="${esc(n.id)}" title="@${esc(n.id)} 멘션 삽입">@</button>`
+                : ''
+            }
+            ${
+              n.status !== 'online'
+                ? `<button type="button" class="icon-btn" data-reconnect-node="${esc(n.id)}" title="재연결">↻</button>`
+                : ''
+            }
+          </div>
         </div>
       `;
     })
     .join('');
+
+  $('member-nodes')
+    .querySelectorAll('[data-member-mention]')
+    .forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        insertQuickMention(btn.dataset.memberMention);
+      });
+    });
+
+  renderMentionQuickBar();
 
   $('member-nodes')
     .querySelectorAll('[data-reconnect-node]')
