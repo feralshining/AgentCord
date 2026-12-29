@@ -895,6 +895,66 @@ test('2-6. Scoped invites, WS isolation, cross-node parallel @nodeId, orchestrat
   }
   assert.ok(winBDispatchedViaNode, 'mentioning orchestrator by node ID (@win-a) must still auto-dispatch @win-b');
 
+  // Autonomous multi-round orchestration (maxDispatchRounds: 3):
+  // User triggers @Lead -> Round 1 wakes win-b -> win-b finishes -> Hub auto-callbacks @Lead with [AUTO-CALLBACK Round 1/3] -> @Lead replies without @mentions -> loop finishes cleanly!
+  const multiRoundPatch = await fetch(`${base}/api/channels/${roomAlpha.id}`, {
+    method: 'PATCH',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      orchestrator: {
+        nodeId: 'win-a',
+        model: 'gpt-5.3-codex',
+        effort: 'high',
+        autoDispatch: true,
+        maxDispatchRounds: 3,
+        label: 'Lead',
+      },
+    }),
+  });
+  assert.equal(multiRoundPatch.status, 200);
+  const multiPatched = await multiRoundPatch.json();
+  assert.equal(multiPatched.channel.orchestrator.maxDispatchRounds, 3);
+
+  const beforeAutoCbMsgs = (await (await fetch(`${base}/api/channels/${roomAlpha.id}/messages?limit=50`, { headers: adminHeaders })).json()).messages;
+  const beforeAutoCbSeq = beforeAutoCbMsgs.reduce((acc, m) => Math.max(acc, m.seq || 0), 0);
+  const multiTriggerRes = await fetch(`${base}/api/channels/${roomAlpha.id}/send`, {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: '@Lead MOCK_DISPATCH_NODE:win-b', wait: true }),
+  });
+  assert.equal(multiTriggerRes.status, 200);
+
+  // Wait up to 6s for: (1) win-b to finish, AND (2) @Lead to receive AUTO-CALLBACK and finish, AND (3) loop to settle
+  let callbackLeadMsg = null;
+  for (let i = 0; i < 60; i++) {
+    const afterMsgs = (await (await fetch(`${base}/api/channels/${roomAlpha.id}/messages?limit=80`, { headers: adminHeaders })).json()).messages;
+    const newer = afterMsgs.filter((m) => (m.seq || 0) > beforeAutoCbSeq);
+    const winAReplies = newer.filter((m) => m.nodeId === 'win-a' && m.status === 'completed');
+    if (winAReplies.length >= 2) {
+      callbackLeadMsg = winAReplies[1];
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(callbackLeadMsg, 'expected Hub to auto-callback orchestrator (@Lead) after dispatched worker (win-b) settled');
+  assert.match(callbackLeadMsg.content, /AUTO-CALLBACK Round 1\/3/, 'orchestrator callback must receive AUTO-CALLBACK Round 1/3 context');
+
+  // Restore maxDispatchRounds to 1 before continuing remaining tests
+  await fetch(`${base}/api/channels/${roomAlpha.id}`, {
+    method: 'PATCH',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      orchestrator: {
+        nodeId: 'win-a',
+        model: 'gpt-5.3-codex',
+        effort: 'high',
+        autoDispatch: true,
+        maxDispatchRounds: 1,
+        label: 'Lead',
+      },
+    }),
+  });
+
   // Participant invite upsert supports effort & preserves order/addedAt
   const beforeEditWinB = (await (await fetch(`${base}/api/channels/${roomAlpha.id}`, { headers: adminHeaders })).json()).channel;
   const origWinBAddedAt = beforeEditWinB.participants.find((p) => p.nodeId === 'win-b')?.addedAt;

@@ -2430,7 +2430,12 @@ function renderHeaderAndInspector() {
     if (hasOrch) {
       const orchShort = ch.orchestrator.label || modelShortLabel(ch.orchestrator.model);
       const effPart = ch.orchestrator.effort ? ` · ${ch.orchestrator.effort}` : '';
-      const autoPart = ch.orchestrator.autoDispatch ? ' · 자동배정' : '';
+      const maxR = Number(ch.orchestrator.maxDispatchRounds) || 1;
+      const autoPart = ch.orchestrator.autoDispatch
+        ? maxR > 1
+          ? ` · 자율 ${maxR}R`
+          : ' · 자동배정'
+        : '';
       orchPill.textContent = `🧭 ${orchShort}${effPart}${autoPart}`;
       orchPill.title = `설계자(Orchestrator): ${ch.orchestrator.nodeId} / ${ch.orchestrator.model}${effPart}${autoPart}`;
     }
@@ -2488,6 +2493,18 @@ function renderHeaderAndInspector() {
     populateOrchestratorModels(orchNode, ch.orchestrator?.model || null);
     if ($('ins-orch-effort')) $('ins-orch-effort').value = ch.orchestrator?.effort || '';
     if ($('ins-orch-auto-dispatch')) $('ins-orch-auto-dispatch').checked = Boolean(ch.orchestrator?.autoDispatch);
+    if ($('ins-orch-max-rounds')) {
+      const rVal = String(ch.orchestrator?.maxDispatchRounds || 1);
+      const sel = $('ins-orch-max-rounds');
+      if (![...sel.options].some((o) => o.value === rVal)) {
+        const opt = document.createElement('option');
+        opt.value = rVal;
+        opt.textContent = `최대 ${rVal}라운드 자율 반복`;
+        sel.appendChild(opt);
+      }
+      sel.value = rVal;
+      sel.disabled = !ch.orchestrator?.autoDispatch;
+    }
     if ($('ins-orch-label')) $('ins-orch-label').value = ch.orchestrator?.label || '';
     if ($('ins-orch-instructions')) $('ins-orch-instructions').value = ch.orchestrator?.instructions || '';
     $('btn-ins-orch-clear')?.classList.toggle('hidden', !ch.orchestrator);
@@ -4386,19 +4403,22 @@ function renderLoopBanner() {
   if (!banner) return;
   const g = ch?.activeGoal;
   const r = ch?.activeRelay;
-  if (!g && !r) {
+  const o = ch?.activeOrchestratorLoop;
+  if (!g && !r && !o) {
     banner.classList.add('hidden');
     banner.classList.remove('is-relay', 'is-verifying');
     banner.innerHTML = '';
     return;
   }
   banner.classList.remove('hidden');
-  banner.classList.toggle('is-relay', Boolean(r && !g));
+  banner.classList.toggle('is-relay', Boolean((r || o) && !g));
   const isVerifying = Boolean(g && (g.phase === 'verifying' || g.phase === 'verifying_cmd'));
   banner.classList.toggle('is-verifying', isVerifying);
   const label = g
     ? `🎯 GOAL ${g.round}/${g.maxRounds} · ${esc(modelShortLabel(g.model))}`
-    : `🔁 RELAY ${r.round}/${r.maxRounds} · ${esc((r.models || []).map(modelShortLabel).join(' ↔ '))}`;
+    : r
+      ? `🔁 RELAY ${r.round}/${r.maxRounds} · ${esc((r.models || []).map(modelShortLabel).join(' ↔ '))}`
+      : `🧭 자율 오케스트레이션 Round ${o.round}/${o.maxRounds}`;
   const phasePill = g
     ? g.phase === 'verifying'
       ? '<span class="loop-phase-pill is-verify">🔍 독립 검증 중</span>'
@@ -4407,10 +4427,14 @@ function renderLoopBanner() {
         : g.phase === 'fixing'
           ? '<span class="loop-phase-pill is-fix">🔁 자동 보완 중</span>'
           : '<span class="loop-phase-pill">실행 중</span>'
-    : '';
+    : o
+      ? o.phase === 'orchestrator'
+        ? '<span class="loop-phase-pill is-verify">🧭 설계자 검수 · 다음 배정 중</span>'
+        : `<span class="loop-phase-pill">⚡ 워커 실행 중 (${(o.pendingNodes || []).map((id) => esc(nodeIdentityInfo(id).hostname)).join(', ')})</span>`
+      : '';
   const rejectPill = g && g.rejections > 0 ? `<span class="loop-meta-pill">보완 ${g.rejections}회</span>` : '';
   const verifyPill = g && g.verifyCmd ? `<span class="loop-meta-pill" title="${esc(g.verifyCmd)}">verify</span>` : '';
-  const text = g ? g.objective : r.topic;
+  const text = g ? g.objective : r ? r.topic : '워커 완료 시 설계자가 자동 콜백되어 다음 단계를 이어갑니다 (중단 버튼으로 즉시 정지)';
   banner.innerHTML = `
     <div class="loop-banner-info">
       <span class="mode-badge ${g ? 'mode-goal' : 'mode-relay'}">${label}</span>
@@ -4718,8 +4742,9 @@ function renderMemberSidebar() {
       const oEff = ch.orchestrator.effort
         ? `<span class="member-effort-pill is-high">${esc(ch.orchestrator.effort)}</span>`
         : '';
+      const oMaxR = Number(ch.orchestrator.maxDispatchRounds) || 1;
       const oAuto = ch.orchestrator.autoDispatch
-        ? `<span class="member-effort-pill">자동배정</span>`
+        ? `<span class="member-effort-pill">${oMaxR > 1 ? `자율 ${oMaxR}R` : '자동배정'}</span>`
         : '';
       const oBusy = oRunning ? `<span class="member-busy-pill">실행 중</span>` : '';
       const oSub = oRunning
@@ -7861,9 +7886,10 @@ function bindEvents() {
     const model = $('ins-orch-model')?.value || state.config?.defaults?.model || 'gpt-6.3-astra';
     const effort = $('ins-orch-effort')?.value || null;
     const autoDispatch = Boolean($('ins-orch-auto-dispatch')?.checked);
+    const maxDispatchRounds = autoDispatch ? Number($('ins-orch-max-rounds')?.value || 1) : 1;
     const label = $('ins-orch-label')?.value.trim() || '';
     const instructions = $('ins-orch-instructions')?.value.trim() || '';
-    return { nodeId, model, effort, autoDispatch, label, instructions };
+    return { nodeId, model, effort, autoDispatch, maxDispatchRounds, label, instructions };
   };
 
   const populateInviteNodeFields = (nodeId) => {
@@ -8014,6 +8040,9 @@ function bindEvents() {
     const ch = getActiveChannel();
     const preferred = ch?.orchestrator?.nodeId === nodeId ? ch.orchestrator.model : null;
     populateOrchestratorModels(nodeId, preferred);
+  });
+  $('ins-orch-auto-dispatch')?.addEventListener('change', (e) => {
+    if ($('ins-orch-max-rounds')) $('ins-orch-max-rounds').disabled = !e.target.checked;
   });
 
   $('btn-ins-orch-save')?.addEventListener('click', async () => {

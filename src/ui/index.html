@@ -558,8 +558,18 @@
                     <input type="checkbox" id="ins-orch-auto-dispatch" />
                     <span>
                       <strong>워커 자동 배정 (Auto-Dispatch)</strong>
-                      <small>설계자 응답의 @노드 멘션을 1회 자동 실행 (루프 방지)</small>
+                      <small>설계자 응답의 @노드 멘션을 자동 실행합니다</small>
                     </span>
+                  </label>
+                  <label class="field" id="ins-orch-rounds-field">
+                    <span>자율 반복 라운드 (워커 완료 시 설계자 자동 콜백)</span>
+                    <select id="ins-orch-max-rounds">
+                      <option value="1">1회 (1-hop, 워커 완료 후 정지)</option>
+                      <option value="4">최대 4라운드 자율 반복</option>
+                      <option value="8">최대 8라운드 자율 반복</option>
+                      <option value="16">최대 16라운드 자율 반복 (무인)</option>
+                      <option value="24">최대 24라운드 자율 반복 (장기)</option>
+                    </select>
                   </label>
                   <label class="field">
                     <span>역할 지침 (선택)</span>

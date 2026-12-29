@@ -288,6 +288,7 @@ export class HubEngine extends EventEmitter {
     this.presence = new Map(); // clientId -> { id, kind, name, lastSeen }
     this.activeGoals = new Map(); // channelId -> { id, objective, model, round, maxRounds, stopped, startedAt }
     this.activeRelays = new Map(); // channelId -> { id, topic, models, round, maxRounds, stopped, startedAt }
+    this.activeOrchestratorLoops = new Map(); // channelId -> { id, round, maxRounds, orchNodeId, orchModel, phase, pendingNodes: Set, results: [], stopped, startedAt }
     this.carryoverAfterSeq = new Map(); // channelId -> seq after explicit full reset
     this.pausedQueues = new Set(); // channelId -> auto-drain paused (e.g. after stop/error/restart)
     this.drainingChannels = new Set(); // channelId -> currently popping/starting queued turn
@@ -1013,6 +1014,7 @@ export class HubEngine extends EventEmitter {
     }));
     const goal = this.activeGoals.get(ch.id) || null;
     const relay = this.activeRelays.get(ch.id) || null;
+    const orchLoop = this.activeOrchestratorLoops.get(ch.id) || null;
     const retrying = [...this.retryingTurns.values()].filter((r) => r.channelId === ch.id);
     const queuedMessages = this.store.listQueue(ch.id);
     if (queuedMessages.length === 0) this.pausedQueues.delete(ch.id);
@@ -1028,13 +1030,29 @@ export class HubEngine extends EventEmitter {
       ...ch,
       pendingHandoffs,
       pendingHandoffCount: pendingHandoffs.length,
-      running: activeTurns.length > 0 || retrying.length > 0 || Boolean(goal) || Boolean(relay),
+      running:
+        activeTurns.length > 0 ||
+        retrying.length > 0 ||
+        Boolean(goal) ||
+        Boolean(relay) ||
+        Boolean(orchLoop && !orchLoop.stopped),
       activeTurns,
       activeTurn: activeTurns[0] || null,
       retryingTurns: retrying,
       queuedMessages,
       queueCount: queuedMessages.length,
       queuePaused: queuedMessages.length > 0 && this.pausedQueues.has(ch.id),
+      activeOrchestratorLoop:
+        orchLoop && !orchLoop.stopped
+          ? {
+              id: orchLoop.id,
+              round: orchLoop.round,
+              maxRounds: orchLoop.maxRounds,
+              phase: orchLoop.phase,
+              pendingNodes: [...orchLoop.pendingNodes],
+              startedAt: orchLoop.startedAt,
+            }
+          : null,
       activeGoal: goal
         ? {
             id: goal.id,
@@ -1090,6 +1108,7 @@ export class HubEngine extends EventEmitter {
       instructions: raw.instructions,
       autoRoute: raw.autoRoute,
       autoDispatch: raw.autoDispatch,
+      maxDispatchRounds: raw.maxDispatchRounds,
     });
     if (!normalized) throw new Error('Invalid orchestrator configuration');
     return normalized;
@@ -1530,6 +1549,7 @@ export class HubEngine extends EventEmitter {
       if (last?.seq) this.carryoverAfterSeq.set(ch.id, last.seq);
       this.stopGoal(ch.id, { silent: true });
       this.stopRelay(ch.id, { silent: true });
+      this.stopOrchestratorLoop(ch.id, { silent: true });
       this.store.clearPendingHandoffs(ch.id);
     }
     const updated = this.store.updateChannel(ch.id, {
@@ -1829,6 +1849,8 @@ export class HubEngine extends EventEmitter {
     targetModel,
     orchestratorRole = null,
     isAutoDispatched = false,
+    isAutoCallback = false,
+    dispatchBatchId = null,
     cwdOverride = null,
     message,
     batchId,
@@ -1952,6 +1974,8 @@ export class HubEngine extends EventEmitter {
       authorKind: codexMsg.authorKind,
       orchestratorRole: orchestratorRole || null,
       isAutoDispatched: Boolean(isAutoDispatched),
+      isAutoCallback: Boolean(isAutoCallback),
+      dispatchBatchId: dispatchBatchId || null,
       threadId,
       turnId: null,
       messageId: codexMsg.id,
@@ -2175,6 +2199,8 @@ export class HubEngine extends EventEmitter {
     targetModel,
     orchestratorRole = null,
     isAutoDispatched = false,
+    isAutoCallback = false,
+    dispatchBatchId = null,
     cwdOverride = null,
     message,
     batchId,
@@ -2244,6 +2270,8 @@ export class HubEngine extends EventEmitter {
       authorKind: agyMsg.authorKind,
       orchestratorRole: orchestratorRole || null,
       isAutoDispatched: Boolean(isAutoDispatched),
+      isAutoCallback: Boolean(isAutoCallback),
+      dispatchBatchId: dispatchBatchId || null,
       resolvedSlug,
       threadId: existingConvId,
       turnId: `agy-${randomUUID().slice(0, 8)}`,
@@ -5172,6 +5200,7 @@ export class HubEngine extends EventEmitter {
     const isScoped = Boolean(model || cleanNodeId);
     const hadGoal = !isScoped && this.stopGoal(ch.id, { silent: true });
     const hadRelay = !isScoped && this.stopRelay(ch.id, { silent: true });
+    const hadOrchLoop = !isScoped && this.stopOrchestratorLoop(ch.id, { silent: true });
     const normModel = model ? normalizeModelId(model) : null;
     const allActive = this._getChannelActiveTurns(ch.id);
     if (normModel || cleanNodeId) {
@@ -5217,12 +5246,13 @@ export class HubEngine extends EventEmitter {
     }
 
     if (targets.length === 0) {
-      if (hadGoal || hadRelay) {
+      if (hadGoal || hadRelay || hadOrchLoop) {
+        const loopName = hadGoal ? 'GOAL' : hadRelay ? 'RELAY' : '설계자 자율 실행';
         this.postNote({
           channelId: ch.id,
           authorKind: 'system',
           authorName: 'System',
-          message: `실행 중이던 ${hadGoal ? 'GOAL' : 'RELAY'} 루프를 중단했습니다.`,
+          message: `실행 중이던 ${loopName} 루프를 중단했습니다.`,
         });
         return { ok: true, channelId: ch.id, stoppedLoop: true };
       }
@@ -5500,21 +5530,30 @@ export class HubEngine extends EventEmitter {
     this._broadcast('message:update', updated);
     this._emitChannelTyping(turnState.channelId, turnState.nodeId);
     if (finalStatus === 'policy_blocked' || finalStatus === 'interrupted' || (finalStatus === 'failed' && !resolvedErr?.retryable)) {
+      if (turnState.isAutoDispatched && turnState.dispatchBatchId) {
+        this._onDispatchedWorkerSettled(turnState, finalStatus, content);
+      } else if (turnState.orchestratorRole || turnState.isAutoCallback) {
+        this.stopOrchestratorLoop(turnState.channelId, { silent: true });
+      }
       if (this.store.listQueue(turnState.channelId).length > 0) {
         this._pauseQueueWithReason(turnState.channelId, `이전 턴이 완료되지 않아(${finalStatus})`);
       }
     } else if (finalStatus === 'completed') {
       this._scheduleQueueDrain(turnState.channelId, 260);
-      const latestChForDispatch = this.store.getChannel(turnState.channelId);
-      const effectiveOrchAutoDispatch =
-        Boolean(turnState.orchestratorRole?.autoDispatch) ||
-        Boolean(
-          latestChForDispatch?.orchestrator?.autoDispatch &&
-            latestChForDispatch.orchestrator.nodeId === turnState.nodeId &&
-            normalizeModelId(latestChForDispatch.orchestrator.model) === normalizeModelId(turnState.model)
-        );
-      if (effectiveOrchAutoDispatch && !turnState.isAutoDispatched && content.trim()) {
-        this._scheduleOrchestratorAutoDispatch(turnState, content);
+      if (turnState.isAutoDispatched && turnState.dispatchBatchId) {
+        this._onDispatchedWorkerSettled(turnState, finalStatus, content);
+      } else {
+        const latestChForDispatch = this.store.getChannel(turnState.channelId);
+        const effectiveOrchAutoDispatch =
+          Boolean(turnState.orchestratorRole?.autoDispatch) ||
+          Boolean(
+            latestChForDispatch?.orchestrator?.autoDispatch &&
+              latestChForDispatch.orchestrator.nodeId === turnState.nodeId &&
+              normalizeModelId(latestChForDispatch.orchestrator.model) === normalizeModelId(turnState.model)
+          );
+        if (effectiveOrchAutoDispatch && !turnState.isAutoDispatched && content.trim()) {
+          this._scheduleOrchestratorAutoDispatch(turnState, content);
+        }
       }
     }
     this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(turnState.channelId)));
@@ -5531,42 +5570,252 @@ export class HubEngine extends EventEmitter {
     });
   }
 
+  stopOrchestratorLoop(channelId, { silent = false } = {}) {
+    const loop = this.activeOrchestratorLoops.get(channelId);
+    if (!loop) return false;
+    loop.stopped = true;
+    this.activeOrchestratorLoops.delete(channelId);
+    if (!silent) {
+      this.postNote({
+        channelId,
+        authorKind: 'system',
+        authorName: 'System',
+        message: `🧭 설계자 자율 실행을 중단했습니다 (Round ${loop.round}/${loop.maxRounds}).`,
+      });
+    }
+    const ch = this.store.getChannel(channelId);
+    if (ch) this._broadcast('channel:upsert', this._enrichChannel(ch));
+    return true;
+  }
+
   _scheduleOrchestratorAutoDispatch(turnState, content) {
     if (this._stopped) return;
     const ch = this.store.getChannel(turnState.channelId);
-    if (!ch || ch.triggerMode !== 'mention') return;
+    if (!ch || ch.triggerMode !== 'mention' || !ch.orchestrator?.autoDispatch) return;
+
+    const maxRounds = Math.min(Math.max(Math.trunc(Number(ch.orchestrator.maxDispatchRounds) || 1), 1), 30);
+    const existingLoop = this.activeOrchestratorLoops.get(ch.id);
+    const prevRound =
+      turnState.isAutoCallback && existingLoop && !existingLoop.stopped && existingLoop.id === turnState.dispatchBatchId
+        ? existingLoop.round
+        : 0;
+
+    // Explicit pause/completion markers stop the autonomous loop cleanly for the user
+    const hasPauseMarker =
+      hasStandaloneMarker(content, '<!-- HANDOFF -->') ||
+      hasStandaloneMarker(content, '<!-- DONE -->') ||
+      hasStandaloneMarker(content, GOAL_COMPLETE_MARKER) ||
+      hasStandaloneMarker(content, GOAL_BLOCKED_MARKER);
+
     const mentions = this._parseMessageMentions(content, ch);
-    const participantMap = new Map((ch.participants || []).map((p) => [p.nodeId, p]));
     let targetNodeIds = [];
-    if (mentions.hasAll) {
-      const invited = (ch.participants || [])
-        .map((p) => p.nodeId)
-        .filter((nId) => nId !== turnState.nodeId && this.config.nodes?.[nId]?.enabled);
-      targetNodeIds = invited.length
-        ? invited
-        : Object.values(this.config.nodes || {})
-            .filter((n) => n.enabled && n.id !== turnState.nodeId)
-            .map((n) => n.id);
-    } else if (mentions.mentionedNodeIds.length > 0) {
-      targetNodeIds = mentions.mentionedNodeIds.filter(
-        (nId) => nId !== turnState.nodeId && this.config.nodes?.[nId]?.enabled
-      );
+    if (!hasPauseMarker) {
+      if (mentions.hasAll) {
+        const invited = (ch.participants || [])
+          .map((p) => p.nodeId)
+          .filter((nId) => nId !== turnState.nodeId && this.config.nodes?.[nId]?.enabled);
+        targetNodeIds = invited.length
+          ? invited
+          : Object.values(this.config.nodes || {})
+              .filter((n) => n.enabled && n.id !== turnState.nodeId)
+              .map((n) => n.id);
+      } else if (mentions.mentionedNodeIds.length > 0) {
+        targetNodeIds = mentions.mentionedNodeIds.filter(
+          (nId) => nId !== turnState.nodeId && this.config.nodes?.[nId]?.enabled
+        );
+      }
     }
     const uniqueNodes = [...new Set(targetNodeIds)];
-    if (uniqueNodes.length === 0) return;
+    if (uniqueNodes.length === 0) {
+      if (existingLoop && prevRound > 0) {
+        this.activeOrchestratorLoops.delete(ch.id);
+        const pauseReason = hasStandaloneMarker(content, '<!-- HANDOFF -->')
+          ? '사용자 확인(HANDOFF) 대기'
+          : '작업 완료/일시정지';
+        this.postNote({
+          channelId: ch.id,
+          authorKind: 'system',
+          authorName: 'System',
+          message: `🧭 설계자 자율 실행 ${pauseReason} (Round ${prevRound}/${maxRounds})`,
+        });
+        this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(ch.id)));
+      }
+      return;
+    }
+
+    const nextRound = prevRound + 1;
+    if (nextRound > maxRounds) {
+      this.activeOrchestratorLoops.delete(ch.id);
+      this.postNote({
+        channelId: ch.id,
+        authorKind: 'system',
+        authorName: 'System',
+        message: `🧭 설계자 자율 실행 최대 라운드(${maxRounds}/${maxRounds})에 도달해 일시정지했습니다.`,
+      });
+      this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(ch.id)));
+      return;
+    }
+
+    const loop = {
+      id: randomUUID(),
+      round: nextRound,
+      maxRounds,
+      orchNodeId: turnState.nodeId,
+      orchModel: turnState.model,
+      phase: 'workers',
+      pendingNodes: new Set(uniqueNodes),
+      results: [],
+      stopped: false,
+      startedAt: existingLoop?.startedAt || Date.now(),
+    };
+    this.activeOrchestratorLoops.set(ch.id, loop);
+    this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(ch.id)));
 
     const timer = setTimeout(() => {
-      this._dispatchOrchestratorWorkers(ch.id, turnState, content, uniqueNodes).catch(() => {});
+      this._dispatchOrchestratorWorkers(ch.id, turnState, content, uniqueNodes, loop).catch(() => {});
     }, 150);
     timer.unref?.();
   }
 
-  async _dispatchOrchestratorWorkers(channelId, orchTurnState, orchContent, targetNodeIds) {
-    if (this._stopped) return;
+  _onDispatchedWorkerSettled(turnState, finalStatus, content) {
+    const loop = this.activeOrchestratorLoops.get(turnState.channelId);
+    if (!loop || loop.stopped || loop.id !== turnState.dispatchBatchId) return;
+    if (!loop.pendingNodes.has(turnState.nodeId)) return;
+    loop.pendingNodes.delete(turnState.nodeId);
+    loop.results.push({
+      nodeId: turnState.nodeId,
+      model: turnState.model,
+      status: finalStatus,
+      preview: String(content || '').trim().slice(0, 600),
+    });
+
+    const ch = this.store.getChannel(turnState.channelId);
+    if (loop.pendingNodes.size > 0) {
+      if (ch) this._broadcast('channel:upsert', this._enrichChannel(ch));
+      return;
+    }
+
+    if (loop.maxRounds <= 1) {
+      this.activeOrchestratorLoops.delete(turnState.channelId);
+      if (ch) this._broadcast('channel:upsert', this._enrichChannel(ch));
+      return;
+    }
+
+    if (loop.round >= loop.maxRounds) {
+      this.activeOrchestratorLoops.delete(turnState.channelId);
+      this.postNote({
+        channelId: turnState.channelId,
+        authorKind: 'system',
+        authorName: 'System',
+        message: `🧭 설계자 자율 실행 최대 라운드(${loop.maxRounds}/${loop.maxRounds})에 도달해 일시정지했습니다.`,
+      });
+      const updatedCh = this.store.getChannel(turnState.channelId);
+      if (updatedCh) this._broadcast('channel:upsert', this._enrichChannel(updatedCh));
+      return;
+    }
+
+    loop.phase = 'orchestrator';
+    if (ch) this._broadcast('channel:upsert', this._enrichChannel(ch));
+    const timer = setTimeout(() => {
+      this._callbackOrchestratorAfterWorkers(turnState.channelId, loop).catch(() => {});
+    }, 450);
+    timer.unref?.();
+  }
+
+  async _callbackOrchestratorAfterWorkers(channelId, loop) {
+    if (this._stopped || loop.stopped) return;
+    const active = this.activeOrchestratorLoops.get(channelId);
+    if (!active || active.id !== loop.id) return;
+    const freshCh = this.store.getChannel(channelId);
+    if (!freshCh || !freshCh.orchestrator?.autoDispatch) {
+      this.activeOrchestratorLoops.delete(channelId);
+      return;
+    }
+
+    const orchNodeId = freshCh.orchestrator.nodeId;
+    const orchModel = normalizeModelId(freshCh.orchestrator.model);
+    const turnKey = this._turnKey(freshCh.id, orchModel, orchNodeId);
+    if (this.activeTurns.has(turnKey)) return;
+
+    const participantMap = new Map((freshCh.participants || []).map((p) => [p.nodeId, p]));
+    const orchPart = participantMap.get(orchNodeId);
+    const orchCwd = orchPart?.cwd || null;
+    const orchEffort = freshCh.orchestrator.effort || orchPart?.effort || null;
+    const lastMsg = this.store.listMessages(freshCh.id, { limit: 1 }).at(-1);
+    const seenSeq = lastMsg?.seq || null;
+
+    const resultSummary = loop.results
+      .map((r) => `- @${r.nodeId} (${r.model}, status=${r.status}): ${r.preview.replace(/\s+/g, ' ').slice(0, 320)}`)
+      .join('\n');
+    const callbackPrompt =
+      `[AUTO-CALLBACK Round ${loop.round}/${loop.maxRounds}]\n` +
+      `All dispatched workers have finished:\n${resultSummary}\n\n` +
+      `Review their full replies in channel history above, then:\n` +
+      `- To continue autonomously, mention the next worker(s) with @<nodeId> (or @all).\n` +
+      `- To pause for human intervention or finish, reply WITHOUT worker @mentions and put <!-- HANDOFF --> or <!-- DONE --> on its own line.`;
+
+    try {
+      if (isAgyModelId(orchModel)) {
+        const agyClient = this.agyNodes.get(orchNodeId);
+        if (!agyClient) throw new Error(`Unknown orchestrator node "${orchNodeId}"`);
+        await agyClient.ensureReady();
+        return await this._runSingleAgyTurn({
+          ch: freshCh,
+          agyClient,
+          targetNodeId: orchNodeId,
+          targetModel: orchModel,
+          orchestratorRole: freshCh.orchestrator,
+          isAutoDispatched: false,
+          isAutoCallback: true,
+          dispatchBatchId: loop.id,
+          cwdOverride: orchCwd,
+          effortOverride: orchEffort,
+          message: callbackPrompt,
+          batchId: null,
+          wait: false,
+          timeoutMs: 600_000,
+          seenSeq,
+        });
+      }
+      const nodeClient = this.nodes.get(orchNodeId);
+      if (!nodeClient) throw new Error(`Unknown orchestrator node "${orchNodeId}"`);
+      await nodeClient.ensureReady();
+      return await this._runSingleCodexTurn({
+        ch: freshCh,
+        nodeClient,
+        targetNodeId: orchNodeId,
+        targetModel: orchModel,
+        orchestratorRole: freshCh.orchestrator,
+        isAutoDispatched: false,
+        isAutoCallback: true,
+        dispatchBatchId: loop.id,
+        cwdOverride: orchCwd,
+        effortOverride: orchEffort,
+        message: callbackPrompt,
+        batchId: null,
+        wait: false,
+        timeoutMs: 600_000,
+        seenSeq,
+      });
+    } catch (err) {
+      this.activeOrchestratorLoops.delete(channelId);
+      this.postNote({
+        channelId,
+        authorKind: 'system',
+        authorName: 'System',
+        message: `⚠️ 설계자 자동 콜백 실패(Round ${loop.round}/${loop.maxRounds}): ${err.message}`,
+      });
+      this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(channelId)));
+    }
+  }
+
+  async _dispatchOrchestratorWorkers(channelId, orchTurnState, orchContent, targetNodeIds, loop = null) {
+    if (this._stopped || loop?.stopped) return;
     const freshCh = this.store.getChannel(channelId);
     if (!freshCh) return;
     const participantMap = new Map((freshCh.participants || []).map((p) => [p.nodeId, p]));
     const batchId = targetNodeIds.length > 1 ? randomUUID() : null;
+    const dispatchBatchId = loop?.id || null;
     const orchMsg = this.store.getMessage(orchTurnState.messageId);
     const seenSeq = orchMsg?.seq || null;
     const promptForWorkers = `[Orchestrator (${orchTurnState.authorName}) Dispatch]\n${orchContent}`;
@@ -5578,19 +5827,50 @@ export class HubEngine extends EventEmitter {
         const targetCwd = p?.cwd || null;
         const targetEffort = p?.effort || null;
         const turnKey = this._turnKey(freshCh.id, targetModel, targetNodeId);
-        if (this.activeTurns.has(turnKey)) return;
+        if (this.activeTurns.has(turnKey)) {
+          if (dispatchBatchId) {
+            this._onDispatchedWorkerSettled(
+              { channelId: freshCh.id, nodeId: targetNodeId, model: targetModel, isAutoDispatched: true, dispatchBatchId },
+              'skipped_busy',
+              'Worker already running another turn'
+            );
+          }
+          return;
+        }
 
-        if (isAgyModelId(targetModel)) {
-          const agyClient = this.agyNodes.get(targetNodeId);
-          if (!agyClient) return;
-          await agyClient.ensureReady();
-          return this._runSingleAgyTurn({
+        try {
+          if (isAgyModelId(targetModel)) {
+            const agyClient = this.agyNodes.get(targetNodeId);
+            if (!agyClient) throw new Error(`Unknown node "${targetNodeId}"`);
+            await agyClient.ensureReady();
+            return await this._runSingleAgyTurn({
+              ch: freshCh,
+              agyClient,
+              targetNodeId,
+              targetModel,
+              orchestratorRole: null,
+              isAutoDispatched: true,
+              dispatchBatchId,
+              cwdOverride: targetCwd,
+              message: promptForWorkers,
+              batchId,
+              wait: false,
+              timeoutMs: 600_000,
+              effortOverride: targetEffort,
+              seenSeq,
+            });
+          }
+          const nodeClient = this.nodes.get(targetNodeId);
+          if (!nodeClient) throw new Error(`Unknown node "${targetNodeId}"`);
+          await nodeClient.ensureReady();
+          return await this._runSingleCodexTurn({
             ch: freshCh,
-            agyClient,
+            nodeClient,
             targetNodeId,
             targetModel,
             orchestratorRole: null,
             isAutoDispatched: true,
+            dispatchBatchId,
             cwdOverride: targetCwd,
             message: promptForWorkers,
             batchId,
@@ -5599,25 +5879,15 @@ export class HubEngine extends EventEmitter {
             effortOverride: targetEffort,
             seenSeq,
           });
+        } catch (err) {
+          if (dispatchBatchId) {
+            this._onDispatchedWorkerSettled(
+              { channelId: freshCh.id, nodeId: targetNodeId, model: targetModel, isAutoDispatched: true, dispatchBatchId },
+              'failed',
+              err?.message || 'Dispatch failed'
+            );
+          }
         }
-        const nodeClient = this.nodes.get(targetNodeId);
-        if (!nodeClient) return;
-        await nodeClient.ensureReady();
-        return this._runSingleCodexTurn({
-          ch: freshCh,
-          nodeClient,
-          targetNodeId,
-          targetModel,
-          orchestratorRole: null,
-          isAutoDispatched: true,
-          cwdOverride: targetCwd,
-          message: promptForWorkers,
-          batchId,
-          wait: false,
-          timeoutMs: 600_000,
-          effortOverride: targetEffort,
-          seenSeq,
-        });
       })
     );
   }

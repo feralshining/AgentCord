@@ -164,6 +164,12 @@ export function normalizeOrchestrator(value) {
   if (value.autoDispatch !== undefined) {
     out.autoDispatch = Boolean(value.autoDispatch);
   }
+  if (value.maxDispatchRounds !== undefined && value.maxDispatchRounds !== null && value.maxDispatchRounds !== '') {
+    const n = Math.trunc(Number(value.maxDispatchRounds));
+    if (Number.isFinite(n) && n >= 1) {
+      out.maxDispatchRounds = Math.min(n, 30);
+    }
+  }
   return out;
 }
 
