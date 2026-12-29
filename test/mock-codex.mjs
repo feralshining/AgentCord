@@ -49,11 +49,25 @@ rl.on('line', (line) => {
   if (method === 'initialized') return;
 
   if (method === 'model/list') {
+    const extraRetired =
+      process.env.MOCK_INCLUDE_RETIRED_MODELS === '1'
+        ? [
+            { id: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', isDefault: true, hidden: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] },
+            { id: 'gpt-6-sol', displayName: 'GPT-6-Sol', isDefault: false, hidden: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] },
+            { id: 'gpt-reserve', displayName: 'GPT-Reserve', isDefault: false, hidden: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] },
+            { id: 'gpt-5.6-sol', displayName: 'GPT-5.6-Sol', isDefault: false, hidden: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+            { id: 'gpt-5.6-terra', displayName: 'GPT-5.6-Terra', isDefault: false, hidden: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+            { id: 'gpt-5.5', displayName: 'GPT-5.5', isDefault: false, hidden: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+            { id: 'gpt-daybreak-blue-latest', displayName: 'Daybreak Blue', isDefault: false, hidden: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+            { id: 'codex-auto-review', displayName: 'Codex Auto Review', isDefault: false, hidden: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+          ]
+        : [];
     send({
       jsonrpc: '2.0',
       id,
       result: {
         data: [
+          ...extraRetired,
           {
             id: 'gpt-5.3-codex',
             displayName: 'GPT-5.3-Codex',
@@ -340,6 +354,27 @@ rl.on('line', (line) => {
           method: 'item/agentMessage/delta',
           params: { threadId, turnId, itemId: `msg-${turnId}`, delta: `Approval decision=${decision?.decision}. ` },
         });
+      }
+
+      if (promptText.includes('TRIGGER_MODEL_NOT_FOUND')) {
+        send({
+          jsonrpc: '2.0',
+          method: 'turn/completed',
+          params: {
+            threadId,
+            turn: {
+              id: turnId,
+              status: 'failed',
+              error: {
+                message: `The '${model}' model is not supported when using Codex with a ChatGPT account.`,
+                codexErrorInfo: 'modelNotFound',
+              },
+              items: [],
+            },
+          },
+        });
+        activeTurnsByThread.delete(threadId);
+        return;
       }
 
       if (promptText.includes('TRIGGER_CYBER_POLICY')) {

@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { startDemoHub } from '../scripts/demo.mjs';
-import { defaultConfig, detectLocalNodeId } from '../src/config.mjs';
+import { DEFAULT_CODEX_MODEL, defaultConfig, detectLocalNodeId } from '../src/config.mjs';
 import { buildMcpSnippets } from '../src/mcp-snippets.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -23,7 +23,7 @@ test('defaultConfig auto-detects local OS node and keeps remote nodes disabled w
     ['linux', 'linux'],
   ]) {
     const cfg = defaultConfig(platform);
-    assert.equal(cfg.defaults.model, 'gpt-5.3-codex');
+    assert.equal(cfg.defaults.model, DEFAULT_CODEX_MODEL);
     assert.ok(cfg.authToken && cfg.authToken.length >= 32);
 
     const enabledNodes = Object.values(cfg.nodes).filter((n) => n.enabled);

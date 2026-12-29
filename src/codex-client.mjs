@@ -7,8 +7,40 @@ import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 
 const RPC_TIMEOUT_MS = 30_000;
+const MODELS_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_STDIO_PATH = join(__dirname, 'mcp-stdio.mjs');
+
+/**
+ * Models confirmed unsupported on ChatGPT-backed Codex accounts or internal-only utility models
+ * that should never appear in the user-facing model selector (even when an older/unauthenticated
+ * node returns a stale model/list cache). Note: `gpt-reserve` is intentionally kept.
+ */
+export const RETIRED_OR_INTERNAL_CODEX_MODELS = new Set([
+  'gpt-5.6-sol',
+  'gpt-5.6-terra',
+  'gpt-5.5',
+  'gpt-5.4',
+  'gpt-5.4-mini',
+  'gpt-5.3-codex-spark',
+  'gpt-daybreak-blue-latest',
+  'gpt-daybreak-red-latest',
+  'codex-auto-review',
+]);
+
+export function isUnsupportedCodexModel(modelOrId) {
+  const isObj = modelOrId && typeof modelOrId === 'object';
+  const rawId = isObj ? modelOrId.id || modelOrId.model || modelOrId.slug : modelOrId;
+  const id = String(rawId || '').trim().toLowerCase();
+  if (!id) return true;
+  if (RETIRED_OR_INTERNAL_CODEX_MODELS.has(id)) return true;
+  if (/^gpt-daybreak-/i.test(id)) return true;
+  if (isObj) {
+    if (modelOrId.supportedInApi === false || modelOrId.supported_in_api === false) return true;
+    if (modelOrId.deprecated === true || modelOrId.isDeprecated === true) return true;
+  }
+  return false;
+}
 
 function readCodexConfigText(codexHome = null) {
   const dir = codexHome || process.env.CODEX_HOME || join(homedir(), '.codex');
@@ -155,6 +187,7 @@ export class CodexNodeClient extends EventEmitter {
     this.latencyMs = null;
     this.connectedAt = null;
     this.models = [];
+    this.unsupportedModels = new Set();
     this.remoteInfo = null;
 
     this._nextId = 1;
@@ -165,6 +198,8 @@ export class CodexNodeClient extends EventEmitter {
     this._stopped = false;
     this._reconnectTimer = null;
     this._pingTimer = null;
+    this._modelsRefreshTimer = null;
+    this._modelsRefreshInFlight = null;
     this._reconnectAttempts = 0;
     this._readyPromise = null;
   }
@@ -338,6 +373,10 @@ export class CodexNodeClient extends EventEmitter {
     if (this._pingTimer) {
       clearInterval(this._pingTimer);
       this._pingTimer = null;
+    }
+    if (this._modelsRefreshTimer) {
+      clearInterval(this._modelsRefreshTimer);
+      this._modelsRefreshTimer = null;
     }
   }
 
@@ -584,8 +623,41 @@ export class CodexNodeClient extends EventEmitter {
     this.notify('initialized');
     this._setStatus('online', null);
 
-    // Fetch ALL available models in the background (paginating nextCursor + including hidden/legacy models).
-    (async () => {
+    // Fetch available models in the background and refresh periodically so retired models never linger.
+    this.refreshModels().catch(() => {});
+    this._startModelsRefreshTimer();
+  }
+
+  _startModelsRefreshTimer() {
+    if (this._modelsRefreshTimer) clearInterval(this._modelsRefreshTimer);
+    this._modelsRefreshTimer = setInterval(() => {
+      if (!this._stopped && this.status === 'online') {
+        this.refreshModels().catch(() => {});
+      }
+    }, MODELS_REFRESH_INTERVAL_MS);
+    this._modelsRefreshTimer.unref?.();
+  }
+
+  markModelUnsupported(modelId) {
+    const clean = String(modelId || '').trim().toLowerCase();
+    if (!clean) return false;
+    this.unsupportedModels.add(clean);
+    const before = this.models.length;
+    this.models = this.models.filter((m) => String(m?.id || '').trim().toLowerCase() !== clean);
+    const removed = this.models.length !== before;
+    if (removed) {
+      this.emit('status', this.getSummary());
+    }
+    if (!this._stopped && this.status === 'online') {
+      this.refreshModels().catch(() => {});
+    }
+    return removed;
+  }
+
+  async refreshModels() {
+    if (this.status !== 'online') return this.models;
+    if (this._modelsRefreshInFlight) return this._modelsRefreshInFlight;
+    const job = (async () => {
       const seen = new Set();
       const collected = [];
       let cursor = null;
@@ -596,8 +668,10 @@ export class CodexNodeClient extends EventEmitter {
         const list = Array.isArray(res?.data) ? res.data : [];
         for (const m of list) {
           const id = m?.id || m?.model || m?.slug;
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
+          const lowerId = String(id || '').trim().toLowerCase();
+          if (!id || seen.has(lowerId)) continue;
+          if (isUnsupportedCodexModel(m) || this.unsupportedModels.has(lowerId)) continue;
+          seen.add(lowerId);
           collected.push({
             id,
             displayName: m.displayName || id,
@@ -617,10 +691,22 @@ export class CodexNodeClient extends EventEmitter {
         cursor = next;
       }
       if (collected.length > 0) {
-        this.models = collected.sort((a, b) => Number(a.hidden) - Number(b.hidden));
-        this.emit('status', this.getSummary());
+        const nextModels = collected.sort((a, b) => Number(a.hidden) - Number(b.hidden));
+        const prevSig = JSON.stringify(this.models);
+        const nextSig = JSON.stringify(nextModels);
+        this.models = nextModels;
+        if (prevSig !== nextSig) {
+          this.emit('status', this.getSummary());
+        }
       }
-    })().catch(() => {});
+      return this.models;
+    })().finally(() => {
+      if (this._modelsRefreshInFlight === job) {
+        this._modelsRefreshInFlight = null;
+      }
+    });
+    this._modelsRefreshInFlight = job;
+    return job;
   }
 
   async getRateLimits() {

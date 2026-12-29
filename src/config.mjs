@@ -201,8 +201,8 @@ export function detectLocalAgyBin() {
   return 'agy';
 }
 
-export const DEFAULT_CODEX_MODEL = 'gpt-5.3-codex';
-export const DEFAULT_AGY_MODEL = 'agy:gemini-2.5-pro';
+export const DEFAULT_CODEX_MODEL = 'gpt-6.3-astra';
+export const DEFAULT_AGY_MODEL = 'agy:gemini-4-neon';
 
 export function detectLocalNodeId(platform = process.platform) {
   if (platform === 'win32') return 'win';

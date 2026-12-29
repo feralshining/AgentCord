@@ -43,6 +43,8 @@ import {
   RELAY_DONE_MARKER,
 } from './commands.mjs';
 import {
+  DEFAULT_AGY_MODEL,
+  DEFAULT_CODEX_MODEL,
   normalizeNodeMeta,
   normalizeNodeOs,
   normalizeNodeTags,
@@ -108,11 +110,11 @@ function extractMessageAttachments(content) {
 
 function normalizeModelId(modelId) {
   const clean = String(modelId || '').trim();
-  if (!clean) return 'gpt-5.3-codex';
+  if (!clean) return DEFAULT_CODEX_MODEL;
   return isAgyModelId(clean) ? canonicalAgyModelId(clean) : clean;
 }
 
-function normalizeTargetModels(models, fallbackModel = 'gpt-5.3-codex') {
+function normalizeTargetModels(models, fallbackModel = DEFAULT_CODEX_MODEL) {
   const list = normalizeModels(models, fallbackModel);
   const deduped = [];
   const seen = new Set();
@@ -582,28 +584,16 @@ export class HubEngine extends EventEmitter {
       { id: 'gpt-6-astra', displayName: 'GPT-6-Astra', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
       { id: 'gpt-6-sol', displayName: 'GPT-6-Sol', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
       { id: 'gpt-6-luna', displayName: 'GPT-6-Luna', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5.6-sol', displayName: 'GPT-5.6-Sol', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5.6-terra', displayName: 'GPT-5.6-Terra', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
       { id: 'gpt-5.6-luna', displayName: 'GPT-5.6-Luna', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5.5', displayName: 'GPT-5.5', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5.4', displayName: 'GPT-5.4', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5.2-codex', displayName: 'GPT-5.2-Codex', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5.1-codex', displayName: 'GPT-5.1-Codex', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5-codex', displayName: 'GPT-5-Codex', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5', displayName: 'GPT-5', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'gpt-5-mini', displayName: 'GPT-5 Mini', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [] },
-      { id: 'o3', displayName: 'o3', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [] },
-      { id: 'o4-mini', displayName: 'o4-mini', provider: 'codex', family: 'gpt', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
+      { id: 'gpt-reserve', displayName: 'GPT-Reserve', provider: 'codex', family: 'gpt', isDefault: false, hidden: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
       { id: 'agy:gemini-4-neon', displayName: 'Gemini Neon', provider: 'antigravity', family: 'gemini', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
       { id: 'agy:gemini-4-carbon', displayName: 'Gemini Carbon', provider: 'antigravity', family: 'gemini', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'agy:gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', provider: 'antigravity', family: 'gemini', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'agy:gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', provider: 'antigravity', family: 'gemini', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [] },
+      { id: 'agy:gemini-helium', displayName: 'Gemini Helium', provider: 'antigravity', family: 'gemini', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
+      { id: 'agy:gemini-4-hydrogen', displayName: 'Gemini Hydrogen', provider: 'antigravity', family: 'gemini', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
+      { id: 'agy:gemini-pro-orchestrator-neon', displayName: 'Orchestrator (Neon)', provider: 'antigravity', family: 'orchestrator', isDefault: false, defaultReasoningEffort: null, supportedReasoningEfforts: [] },
+      { id: 'agy:gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', provider: 'antigravity', family: 'orchestrator', isDefault: false, defaultReasoningEffort: null, supportedReasoningEfforts: [] },
       { id: 'agy:claude-opus-5-5', displayName: 'Claude Opus 5.5', provider: 'antigravity', family: 'claude', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [] },
       { id: 'agy:claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5', provider: 'antigravity', family: 'claude', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'agy:claude-opus-4-6', displayName: 'Claude Opus 4.6', provider: 'antigravity', family: 'claude', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [] },
-      { id: 'agy:claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', provider: 'antigravity', family: 'claude', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] },
-      { id: 'agy:claude-haiku-4-5', displayName: 'Claude Haiku 4.5', provider: 'antigravity', family: 'claude', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [] },
     ];
   }
 
@@ -763,6 +753,29 @@ export class HubEngine extends EventEmitter {
     codex.reconnect();
     agy?.refresh().catch(() => {});
     return this._buildNodeSummary(nodeId);
+  }
+
+  async refreshNodeModels(nodeId = null) {
+    const targets = nodeId ? [nodeId] : [...this.nodes.keys()];
+    for (const id of targets) {
+      if (!this.nodes.has(id)) {
+        if (nodeId) throw new Error(`Unknown node "${nodeId}"`);
+        continue;
+      }
+    }
+    await Promise.all(
+      targets.map(async (id) => {
+        const codex = this.nodes.get(id);
+        const agy = this.agyNodes.get(id);
+        await Promise.all([
+          codex?.status === 'online' ? codex.refreshModels().catch(() => {}) : Promise.resolve(),
+          agy?.config?.enabled ? agy.refresh().catch(() => {}) : Promise.resolve(),
+        ]);
+        const sum = this._buildNodeSummary(id);
+        if (sum) this._broadcast('node:status', sum);
+      })
+    );
+    return nodeId ? this._buildNodeSummary(nodeId) : this.listNodes();
   }
 
   getBootstrapState() {
@@ -4458,7 +4471,7 @@ export class HubEngine extends EventEmitter {
       }
       const a = this.agyNodes.get(nid);
       if (a?.status === 'online') {
-        const defAgy = a.models?.[0]?.id || 'agy:gemini-2.5-pro';
+        const defAgy = a.models?.[0]?.id || DEFAULT_AGY_MODEL;
         return { nodeId: nid, codexClient: c, agyClient: a, model: defAgy };
       }
     }
@@ -5403,6 +5416,14 @@ export class HubEngine extends EventEmitter {
     const resolvedErr =
       errorInfo || (status === 'failed' || status === 'policy_blocked' ? classifyTurnError(fallbackError) : null);
     const finalStatus = resolvedErr?.category === 'policy_blocked' ? 'policy_blocked' : status;
+
+    if (resolvedErr?.category === 'model_unsupported' && turnState.model) {
+      if (turnState.provider === 'antigravity' || isAgyModelId(turnState.model)) {
+        this.agyNodes.get(turnState.nodeId)?.markModelUnsupported(turnState.model);
+      } else {
+        this.nodes.get(turnState.nodeId)?.markModelUnsupported(turnState.model);
+      }
+    }
 
     let content = turnState.content || '';
     if (finalStatus === 'failed' || finalStatus === 'policy_blocked') {

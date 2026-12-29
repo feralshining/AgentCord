@@ -1367,10 +1367,15 @@ export function createHubServer({
 
       if (method === 'GET' && pathname === '/api/models') {
         const nodeId = url.searchParams.get('node') || null;
+        if (url.searchParams.get('refresh') === '1' || url.searchParams.get('force') === '1') {
+          if (auth.isAdmin) {
+            await engine.refreshNodeModels(nodeId);
+          }
+        }
         return sendJson(res, 200, { models: engine.getModelCatalog(nodeId) });
       }
 
-      const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)(\/reconnect|\/media|\/uploads|\/files|\/codex-threads)?$/);
+      const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)(\/reconnect|\/refresh-models|\/media|\/uploads|\/files|\/codex-threads)?$/);
       if (nodeMatch) {
         if (!assertAdmin(auth, res)) return;
         const nodeId = decodeURIComponent(nodeMatch[1]);
@@ -1390,6 +1395,10 @@ export function createHubServer({
         }
         if (method === 'POST' && nodeMatch[2] === '/reconnect') {
           return sendJson(res, 200, { node: engine.reconnectNode(nodeId) });
+        }
+        if (method === 'POST' && nodeMatch[2] === '/refresh-models') {
+          const node = await engine.refreshNodeModels(nodeId);
+          return sendJson(res, 200, { node, models: node?.models || [] });
         }
         if (method === 'POST' && nodeMatch[2] === '/uploads') {
           const nodeCfg = config.nodes?.[nodeId];

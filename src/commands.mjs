@@ -420,7 +420,7 @@ export function parseGoalArgs(rest, { defaultRounds = DEFAULT_GOAL_MAX_ROUNDS, m
   let criticEnabled = true;
 
   // Parse leading optional flags in any order:
-  //   /goal 20 ... | /goal --rounds 20 --verify "npm test" --critic gpt-5.3-codex --no-critic ...
+  //   /goal 20 ... | /goal --rounds 20 --verify "npm test" --critic gpt-6.3-astra --no-critic ...
   let progressed = true;
   while (progressed && s) {
     progressed = false;
@@ -860,6 +860,24 @@ export function classifyTurnError(errInput) {
     };
   }
 
+  if (
+    code === 'modelNotFound' ||
+    code === 'invalidModel' ||
+    code === 'modelUnsupported' ||
+    /\bmodel[_\s-]?not[_\s-]?found\b|model is not supported|is not supported when using codex|is not recognized as a known model|invalid model selection|unsupported model|deprecated model/i.test(
+      lower
+    )
+  ) {
+    return {
+      category: 'model_unsupported',
+      code: code || 'modelNotFound',
+      message: rawMsg || '더 이상 지원하지 않는 모델입니다.',
+      retryable: false,
+      userHint:
+        '이 모델은 현재 계정/노드에서 더 이상 지원하지 않습니다. 사용 가능 목록에서 자동 제외되었으니 상단 모델 선택기에서 다른 지원 모델을 선택해 주세요.',
+    };
+  }
+
   const hasTransientPattern =
     (code && TRANSIENT_ERROR_CODES.has(code)) ||
     /\b(econnreset|econnrefused|etimedout|epipe|ehostunreach|enetunreach|socket hang up|stream disconnected|connection closed|connection reset|remote node offline|app-server exited|node disconnected|node connection lost|worker exited unexpectedly|502|503|504|overloaded|temporarily unavailable)\b/i.test(
@@ -897,7 +915,9 @@ export function buildCheckpointCallout({ errorInfo, activities = [], hadPartial 
           ? `컨텍스트 한도 초과 · 체크포인트 보존됨`
           : info.category === 'rate_limit'
             ? `사용량/속도 제한 (${info.code}) · 체크포인트 보존됨`
-            : `응답 실패 (${info.code})`;
+            : info.category === 'model_unsupported'
+              ? `지원 종료·미지원 모델 (${info.code})`
+              : `응답 실패 (${info.code})`;
 
   const cmdCount = (activities || []).filter((a) => a.kind === 'command').length;
   const files = [];

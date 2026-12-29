@@ -6,6 +6,7 @@ import WebSocket from 'ws';
 const EFFORT_SUFFIXES = ['low', 'medium', 'high', 'xhigh', 'max'];
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
 const IDLE_TTL_MS = 15 * 60 * 1000;
+const ONLINE_MODELS_REFRESH_MS = 10 * 60 * 1000;
 
 function resolveBinSpawn(bin, args) {
   if (process.platform === 'win32' && /\.(mjs|cjs|js)$/i.test(bin)) {
@@ -35,7 +36,7 @@ export function canonicalAgyModelId(slug) {
 
 /**
  * Parse raw `agy models` CLI text (including spinner CR bytes) into grouped canonical models
- * so effort variants (e.g. gemini-2.5-pro-low/medium/high/xhigh) show cleanly as one selectable
+ * so effort variants (e.g. gemini-4-neon-low/medium/high/xhigh) show cleanly as one selectable
  * model with supportedReasoningEfforts + effortSlugs map.
  */
 export function parseAgyModelsOutput(rawText) {
@@ -80,7 +81,7 @@ export function parseAgyModelsOutput(rawText) {
         displayName: baseLabel,
         provider: 'antigravity',
         family,
-        isDefault: order.length === 0 || baseSlug === 'gemini-2.5-pro',
+        isDefault: order.length === 0 || baseSlug === 'gemini-4-neon',
         effortSlugs: {},
         supportedReasoningEfforts: [],
         defaultReasoningEffort: null,
@@ -112,7 +113,7 @@ export function resolveAgyModelSlug(modelId, requestedEffort, catalog = []) {
   const canonicalId = canonicalAgyModelId(bare);
   const entry = catalog.find((m) => m.id === canonicalId || m.rawBaseSlug === bare);
 
-  // If user passed an explicit suffixed slug (e.g. agy:gemini-2.5-pro-xhigh), respect it verbatim!
+  // If user passed an explicit suffixed slug (e.g. agy:gemini-4-neon-xhigh), respect it verbatim!
   if (!entry) {
     return { slug: bare, effectiveEffort: requestedEffort || null };
   }
@@ -479,9 +480,11 @@ export class AntigravityNodeClient extends EventEmitter {
     this.lastError = null;
     this.version = null;
     this.models = [];
+    this.unsupportedModels = new Set();
     this.workers = new Map(); // sessionKey -> WarmAgyWorker
     this._stopped = false;
     this._refreshTimer = null;
+    this._lastModelsRefreshAt = 0;
     this._idleSweep = setInterval(() => this._reapIdleWorkers(), 60_000);
     this._idleSweep.unref?.();
   }
@@ -512,13 +515,42 @@ export class AntigravityNodeClient extends EventEmitter {
       return;
     }
     this.refresh().catch(() => {});
-    // Periodically refresh remote/local agy availability every 60s
+    // Periodically refresh remote/local agy availability (every 60s when offline, 10m when online)
     this._refreshTimer = setInterval(() => {
-      if (!this._stopped && this.config.enabled && this.status !== 'online') {
+      if (this._stopped || !this.config.enabled) return;
+      if (this.status !== 'online' || Date.now() - this._lastModelsRefreshAt >= ONLINE_MODELS_REFRESH_MS) {
         this.refresh().catch(() => {});
       }
     }, 60_000);
     this._refreshTimer.unref?.();
+  }
+
+  _filterSupportedModels(models) {
+    if (!Array.isArray(models)) return [];
+    if (this.unsupportedModels.size === 0) return models;
+    return models.filter((m) => {
+      const id = String(m?.id || '').trim().toLowerCase();
+      const base = String(m?.rawBaseSlug || stripAgyPrefix(id)).trim().toLowerCase();
+      return !this.unsupportedModels.has(id) && !this.unsupportedModels.has(base);
+    });
+  }
+
+  markModelUnsupported(modelId) {
+    const bare = stripAgyPrefix(modelId).trim().toLowerCase();
+    const canonical = canonicalAgyModelId(bare).toLowerCase();
+    if (!bare) return false;
+    this.unsupportedModels.add(bare);
+    this.unsupportedModels.add(canonical);
+    const before = this.models.length;
+    this.models = this._filterSupportedModels(this.models);
+    const removed = this.models.length !== before;
+    if (removed) {
+      this.emit('status', this.getSummary());
+    }
+    if (!this._stopped && this.config.enabled) {
+      this.refresh().catch(() => {});
+    }
+    return removed;
   }
 
   stop() {
@@ -589,12 +621,13 @@ export class AntigravityNodeClient extends EventEmitter {
           });
         });
 
-        const parsed = parseAgyModelsOutput(modelsOut);
+        const parsed = this._filterSupportedModels(parseAgyModelsOutput(modelsOut));
         if (parsed.length === 0) {
           this.models = [];
           this._setStatus('error', 'agy 로그인 필요 (터미널에서 agy login 실행)');
           return this.getSummary();
         }
+        this._lastModelsRefreshAt = Date.now();
         this.models = parsed;
         this._setStatus('online', null);
       } catch (err) {
@@ -624,10 +657,12 @@ export class AntigravityNodeClient extends EventEmitter {
       }
       const data = await res.json();
       this.version = data.version || null;
-      this.models = Array.isArray(data.models) && data.models.length > 0
+      const rawModels = Array.isArray(data.models) && data.models.length > 0
         ? data.models
         : parseAgyModelsOutput(data.raw || '');
+      this.models = this._filterSupportedModels(rawModels);
       if (this.models.length > 0) {
+        this._lastModelsRefreshAt = Date.now();
         this._setStatus('online', null);
       } else {
         this._setStatus('offline', data.error || 'Remote agy 미설치/미로그인');

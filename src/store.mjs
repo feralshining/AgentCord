@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { DB_PATH, ensureDataDir } from './config.mjs';
+import { DB_PATH, DEFAULT_AGY_MODEL, DEFAULT_CODEX_MODEL, ensureDataDir } from './config.mjs';
 
 function slugify(name) {
   const cleaned = String(name || '')
@@ -12,7 +12,7 @@ function slugify(name) {
   return cleaned || `room-${randomUUID().slice(0, 6)}`;
 }
 
-export function normalizeModels(models, fallbackModel = 'gpt-5.3-codex') {
+export function normalizeModels(models, fallbackModel = DEFAULT_CODEX_MODEL) {
   const raw = Array.isArray(models) ? models : models ? [models] : [];
   const deduped = [];
   const seen = new Set();
@@ -24,7 +24,7 @@ export function normalizeModels(models, fallbackModel = 'gpt-5.3-codex') {
     }
   }
   if (deduped.length === 0) {
-    deduped.push(String(fallbackModel || 'gpt-5.3-codex').trim() || 'gpt-5.3-codex');
+    deduped.push(String(fallbackModel || DEFAULT_CODEX_MODEL).trim() || DEFAULT_CODEX_MODEL);
   }
   return deduped;
 }
@@ -1401,7 +1401,7 @@ export class CordStore {
     };
 
     for (const r of rows) {
-      const model = r.model || (r.author_kind === 'agy' ? 'agy:gemini-2.5-pro' : 'gpt-5.3-codex');
+      const model = r.model || (r.author_kind === 'agy' ? DEFAULT_AGY_MODEL : DEFAULT_CODEX_MODEL);
       const provider = classifyProvider(r.author_kind, model);
       const isAgy = r.author_kind === 'agy';
       let usage = null;

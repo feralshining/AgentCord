@@ -1391,30 +1391,23 @@ function getCatalogForNode(nodeId) {
     { id: 'gpt-6-astra', displayName: 'GPT-6-Astra', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'gpt-6-sol', displayName: 'GPT-6-Sol', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'gpt-6-luna', displayName: 'GPT-6-Luna', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'gpt-5.6-sol', displayName: 'GPT-5.6-Sol', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'gpt-5.6-terra', displayName: 'GPT-5.6-Terra', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'gpt-5.6-luna', displayName: 'GPT-5.6-Luna', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'gpt-5.5', displayName: 'GPT-5.5', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'gpt-5.4', displayName: 'GPT-5.4', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'gpt-5.2-codex', displayName: 'GPT-5.2-Codex', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'gpt-5', displayName: 'GPT-5', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'o3', displayName: 'o3', provider: 'codex', family: 'gpt', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-reserve', displayName: 'GPT-Reserve', provider: 'codex', family: 'gpt', isDefault: false, hidden: true, supportedReasoningEfforts: [] },
     { id: 'agy:gemini-4-neon', displayName: 'Gemini Neon', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'agy:gemini-4-carbon', displayName: 'Gemini Carbon', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'agy:gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'agy:gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'agy:gemini-helium', displayName: 'Gemini Helium', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'agy:gemini-4-hydrogen', displayName: 'Gemini Hydrogen', provider: 'antigravity', family: 'gemini', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'agy:gemini-pro-orchestrator-neon', displayName: 'Orchestrator (Neon)', provider: 'antigravity', family: 'orchestrator', isDefault: false, supportedReasoningEfforts: [] },
+    { id: 'agy:gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', provider: 'antigravity', family: 'orchestrator', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'agy:claude-opus-5-5', displayName: 'Claude Opus 5.5', provider: 'antigravity', family: 'claude', isDefault: false, supportedReasoningEfforts: [] },
     { id: 'agy:claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5', provider: 'antigravity', family: 'claude', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'agy:claude-opus-4-6', displayName: 'Claude Opus 4.6', provider: 'antigravity', family: 'claude', isDefault: false, supportedReasoningEfforts: [] },
-    { id: 'agy:claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', provider: 'antigravity', family: 'claude', isDefault: false, supportedReasoningEfforts: [] },
   ];
 }
 
 function getChannelModels(ch) {
-  if (!ch) return [state.config?.defaults?.model || 'gpt-5.3-codex'];
+  if (!ch) return [state.config?.defaults?.model || 'gpt-6.3-astra'];
   if (Array.isArray(ch.models) && ch.models.length > 0) return ch.models;
-  return [ch.model || state.config?.defaults?.model || 'gpt-5.3-codex'];
+  return [ch.model || state.config?.defaults?.model || 'gpt-6.3-astra'];
 }
 
 function resolveNodeOs(nodeOrId) {
@@ -1893,7 +1886,7 @@ function populateOrchestratorModels(nodeId, selectedModel = null) {
   const catalog = getCatalogForNode(nodeId);
   const items = catalog.length
     ? catalog
-    : [{ id: state.config?.defaults?.model || 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex' }];
+    : [{ id: state.config?.defaults?.model || 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra' }];
   const hasSelected = selectedModel && items.some((m) => m.id === selectedModel);
   const allItems = hasSelected
     ? items
@@ -1984,7 +1977,8 @@ function findFallbackAgyNode(ch = null) {
 
 function resolvePresetModels(nodeId, preset, ch = null) {
   const catalog = getCatalogForNode(nodeId);
-  const codexMods = catalog.filter((m) => m.provider !== 'antigravity');
+  const codexMods = catalog.filter((m) => m.provider !== 'antigravity' && !m.hidden);
+  const allCodexMods = codexMods.length > 0 ? codexMods : catalog.filter((m) => m.provider !== 'antigravity');
   let agyMods = catalog.filter((m) => m.provider === 'antigravity');
   if (agyMods.length === 0) {
     const fbAgy = findFallbackAgyNode(ch || getActiveChannel());
@@ -1996,20 +1990,20 @@ function resolvePresetModels(nodeId, preset, ch = null) {
   const claudeMods = agyMods.filter((m) => m.family === 'claude' || String(m.id).toLowerCase().includes('claude'));
 
   const primaryCodex =
-    codexMods.find((m) => m.isDefault)?.id ||
-    codexMods[0]?.id ||
+    allCodexMods.find((m) => m.isDefault)?.id ||
+    allCodexMods[0]?.id ||
     state.config?.defaults?.model ||
-    'gpt-5.3-codex';
+    'gpt-6.3-astra';
   const primaryGemini =
-    geminiMods.find((m) => m.isDefault)?.id || geminiMods[0]?.id || 'agy:gemini-2.5-pro';
-  const primaryClaude = claudeMods[0]?.id || 'agy:claude-opus-4-6';
+    geminiMods.find((m) => m.isDefault)?.id || geminiMods[0]?.id || 'agy:gemini-4-neon';
+  const primaryClaude = claudeMods[0]?.id || 'agy:claude-opus-5-5';
 
   if (preset === 'default') return [primaryCodex];
   if (preset === 'gpt-gemini') return [primaryCodex, primaryGemini];
   if (preset === 'trio3') return [primaryCodex, primaryGemini, primaryClaude];
   if (preset === 'gemini-all') {
     const picks = geminiMods.slice(0, 3).map((m) => m.id);
-    return picks.length > 0 ? picks : ['agy:gemini-2.5-pro', 'agy:gemini-2.5-flash', 'agy:gemini-2.5-flash-lite'];
+    return picks.length > 0 ? picks : ['agy:gemini-4-neon', 'agy:gemini-4-carbon', 'agy:gemini-helium'];
   }
   return [primaryCodex];
 }
@@ -2221,14 +2215,20 @@ function renderModelPopover() {
         .map((m) => ({ ...m, _viaNodeShort: nodeIdentityInfo(fbAgyNode).short || fbAgyNode.id.toUpperCase() }))
     : [];
   const catalog = [...rawCatalog, ...delegatedAgyModels];
+  const hasLiveCodexCatalog = catalog.some((m) => m.provider !== 'antigravity');
+  const hasLiveAgyCatalog = catalog.some((m) => m.provider === 'antigravity');
   const extraModels = selected
     .filter((id) => !catalog.some((m) => m.id === id))
-    .map((id) => ({
-      id,
-      displayName: id.replace(/^agy:/i, ''),
-      provider: isAgyModel(id) ? 'antigravity' : 'codex',
-      ...(isAgyModel(id) && fbAgyNode ? { _viaNodeShort: nodeIdentityInfo(fbAgyNode).short || fbAgyNode.id.toUpperCase() } : {}),
-    }));
+    .map((id) => {
+      const agy = isAgyModel(id);
+      return {
+        id,
+        displayName: id.replace(/^agy:/i, ''),
+        provider: agy ? 'antigravity' : 'codex',
+        _unsupported: agy ? hasLiveAgyCatalog : hasLiveCodexCatalog,
+        ...(agy && fbAgyNode ? { _viaNodeShort: nodeIdentityInfo(fbAgyNode).short || fbAgyNode.id.toUpperCase() } : {}),
+      };
+    });
   const allModels = [...catalog, ...extraModels];
 
   const codexCount = allModels.filter((m) => m.provider !== 'antigravity').length;
@@ -2284,6 +2284,7 @@ function renderModelPopover() {
               ${m._viaNodeShort ? `<span class="role-tag tag-member">via ${esc(m._viaNodeShort)}</span>` : ''}
               ${m.isDefault ? '<span class="role-tag tag-codex">DEFAULT</span>' : ''}
               ${m.hidden ? '<span class="role-tag tag-interrupted">HIDDEN</span>' : ''}
+              ${m._unsupported ? '<span class="role-tag tag-failed" title="현재 노드 지원 목록에 없는 미지원/지원 종료 모델">미지원</span>' : ''}
             </div>
             <div class="model-opt-meta">${esc(m.id)} · ${esc(effortRange)}</div>
           </div>
@@ -7857,7 +7858,7 @@ function bindEvents() {
   const buildOrchestratorPayloadFromInspector = () => {
     const nodeId = $('ins-orch-node')?.value || '';
     if (!nodeId) return null;
-    const model = $('ins-orch-model')?.value || state.config?.defaults?.model || 'gpt-5.3-codex';
+    const model = $('ins-orch-model')?.value || state.config?.defaults?.model || 'gpt-6.3-astra';
     const effort = $('ins-orch-effort')?.value || null;
     const autoDispatch = Boolean($('ins-orch-auto-dispatch')?.checked);
     const label = $('ins-orch-label')?.value.trim() || '';
@@ -7878,7 +7879,7 @@ function bindEvents() {
       const catalog = getCatalogForNode(nodeId);
       const items = catalog.length
         ? catalog
-        : [{ id: state.config?.defaults?.model || 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex' }];
+        : [{ id: state.config?.defaults?.model || 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra' }];
       const hasExisting = existingPart?.model && items.some((m) => m.id === existingPart.model);
       const allItems = hasExisting
         ? items

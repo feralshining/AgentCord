@@ -1262,7 +1262,7 @@ server.on('upgrade', (req, socket) => {
         `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
     );
 
-    const model = url.searchParams.get('model') || 'gemini-2.5-pro';
+    const model = url.searchParams.get('model') || 'gemini-4-neon';
     const reqCwd = url.searchParams.get('cwd') || DEFAULT_CWD;
     const convId = url.searchParams.get('conversationId') || '';
     const useSandbox = url.searchParams.get('sandbox') === '1';

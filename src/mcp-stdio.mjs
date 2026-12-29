@@ -181,7 +181,7 @@ const TOOLS = [
   {
     name: 'cord_send',
     description:
-      'Send a message to one or multiple models in parallel across OpenAI Codex (e.g. gpt-5.3-codex, gpt-5, o3, ...) AND Antigravity (e.g. agy:gemini-2.5-pro, agy:gemini-2.5-flash, agy:claude-opus-4-6, agy:claude-sonnet-4-6) on any configured execution node inside a Discord-style live channel. Default wait=true returns reply(ies) directly.',
+      'Send a message to one or multiple models in parallel across OpenAI Codex (e.g. gpt-6.3-astra, gpt-6.2-sol, gpt-6-sol, ...) AND Antigravity (e.g. agy:gemini-4-neon, agy:gemini-4-carbon, agy:claude-opus-5-5, agy:claude-sonnet-5-5) on any configured execution node inside a Discord-style live channel. Default wait=true returns reply(ies) directly.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -198,11 +198,11 @@ const TOOLS = [
           description: 'Target execution node ID (run cord_nodes to list configured nodes; defaults to the Hub local node).',
         },
         cwd: { type: 'string', description: 'Working directory on the target node.' },
-        model: { type: 'string', description: 'Single model override (e.g. "gpt-5.3-codex" or "agy:gemini-2.5-pro").' },
+        model: { type: 'string', description: 'Single model override (e.g. "gpt-6.3-astra" or "agy:gemini-4-neon").' },
         models: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Multiple Codex and/or Antigravity models to run in parallel (e.g. ["gpt-5.3-codex", "agy:gemini-2.5-pro", "agy:claude-opus-4-6"]).',
+          description: 'Multiple Codex and/or Antigravity models to run in parallel (e.g. ["gpt-6.3-astra", "agy:gemini-4-neon", "agy:claude-opus-5-5"]).',
         },
         effort: {
           type: 'string',
