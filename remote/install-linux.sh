@@ -23,7 +23,13 @@ curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
   -o "${DIR}/remote-node.mjs"
 chmod 700 "${DIR}/remote-node.mjs"
 
+curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
+  "http://${HUB_HOST}:${HUB_PORT}/setup/supervisor.mjs" \
+  -o "${DIR}/supervisor.mjs" || true
+chmod 700 "${DIR}/supervisor.mjs" 2>/dev/null || true
+
 cat > "${DIR}/node.env" <<EOF
+AGENT_CORD_HUB_URL=http://${HUB_HOST}:${HUB_PORT}
 AGENT_CORD_TOKEN=${TOKEN}
 AGENT_CORD_BIND=${BIND}
 AGENT_CORD_PORT=${PORT}

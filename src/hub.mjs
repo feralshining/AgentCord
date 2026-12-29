@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { dirname, extname, join, normalize } from 'node:path';
@@ -1262,6 +1262,21 @@ export function createHubServer({
         return sendJson(res, 200, payload);
       }
 
+      if (method === 'GET' && pathname === '/setup/remote-version') {
+        if (!assertAdmin(auth, res)) return;
+        const rnPath = join(REMOTE_DIR, 'remote-node.mjs');
+        const supPath = join(REMOTE_DIR, 'supervisor.mjs');
+        const rnBuf = existsSync(rnPath) ? readFileSync(rnPath) : null;
+        const supBuf = existsSync(supPath) ? readFileSync(supPath) : null;
+        return sendJson(res, 200, {
+          ok: true,
+          remoteNodeHash: rnBuf ? createHash('sha256').update(rnBuf).digest('hex') : null,
+          remoteNodeBytes: rnBuf ? rnBuf.length : 0,
+          supervisorHash: supBuf ? createHash('sha256').update(supBuf).digest('hex') : null,
+          supervisorBytes: supBuf ? supBuf.length : 0,
+        });
+      }
+
       if (method === 'GET' && pathname === '/setup/remote-node.mjs') {
         if (!assertAdmin(auth, res)) return;
         const scriptPath = join(REMOTE_DIR, 'remote-node.mjs');
@@ -1375,7 +1390,7 @@ export function createHubServer({
         return sendJson(res, 200, { models: engine.getModelCatalog(nodeId) });
       }
 
-      const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)(\/reconnect|\/refresh-models|\/restart-codex|\/media|\/uploads|\/files|\/codex-threads)?$/);
+      const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)(\/reconnect|\/refresh-models|\/restart-codex|\/update|\/media|\/uploads|\/files|\/codex-threads)?$/);
       if (nodeMatch) {
         if (!assertAdmin(auth, res)) return;
         const nodeId = decodeURIComponent(nodeMatch[1]);
@@ -1403,6 +1418,10 @@ export function createHubServer({
         if (method === 'POST' && nodeMatch[2] === '/restart-codex') {
           const result = await engine.restartNodeCodex(nodeId);
           return sendJson(res, result.ok ? 200 : 502, result);
+        }
+        if (method === 'POST' && nodeMatch[2] === '/update') {
+          const result = await engine.updateRemoteNode(nodeId, { force: true });
+          return sendJson(res, result.ok ? 200 : result.unsupported ? 501 : 502, result);
         }
         if (method === 'POST' && nodeMatch[2] === '/uploads') {
           const nodeCfg = config.nodes?.[nodeId];

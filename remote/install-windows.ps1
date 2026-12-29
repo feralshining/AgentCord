@@ -95,10 +95,11 @@ if (-not $effectiveCwd) {
 
 # Intentionally omit AGENT_CORD_CODEX_BIN so remote-node.mjs always auto-discovers the latest Codex AppX/CLI
 $envPayload = [ordered]@{
-  AGENT_CORD_TOKEN = $Token
-  AGENT_CORD_BIND  = $Bind
-  AGENT_CORD_PORT  = [string]$Port
-  AGENT_CORD_CWD   = $effectiveCwd
+  AGENT_CORD_HUB_URL = $baseUrl
+  AGENT_CORD_TOKEN   = $Token
+  AGENT_CORD_BIND    = $Bind
+  AGENT_CORD_PORT    = [string]$Port
+  AGENT_CORD_CWD     = $effectiveCwd
 } | ConvertTo-Json -Depth 4
 Write-Utf8NoBom $envJsonPath $envPayload
 

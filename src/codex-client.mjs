@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -9,8 +10,23 @@ import { detectLocalCodexBin, findCodeModeHost } from './config.mjs';
 
 const RPC_TIMEOUT_MS = 30_000;
 const MODELS_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+const AUTO_UPDATE_COOLDOWN_MS = 5 * 60 * 1000;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_STDIO_PATH = join(__dirname, 'mcp-stdio.mjs');
+const REMOTE_DIR = join(__dirname, '..', 'remote');
+
+export function readRemoteBundleFiles() {
+  const remoteNodePath = join(REMOTE_DIR, 'remote-node.mjs');
+  const supervisorPath = join(REMOTE_DIR, 'supervisor.mjs');
+  const remoteNodeSource = existsSync(remoteNodePath) ? readFileSync(remoteNodePath, 'utf8') : null;
+  const supervisorSource = existsSync(supervisorPath) ? readFileSync(supervisorPath, 'utf8') : null;
+  return {
+    remoteNodeSource,
+    remoteNodeHash: remoteNodeSource ? createHash('sha256').update(remoteNodeSource, 'utf8').digest('hex') : null,
+    supervisorSource,
+    supervisorHash: supervisorSource ? createHash('sha256').update(supervisorSource, 'utf8').digest('hex') : null,
+  };
+}
 
 /**
  * Models confirmed unsupported on ChatGPT-backed Codex accounts or internal-only utility models
@@ -201,6 +217,8 @@ export class CodexNodeClient extends EventEmitter {
     this._pingTimer = null;
     this._modelsRefreshTimer = null;
     this._modelsRefreshInFlight = null;
+    this._lastAutoUpdateAttemptAt = 0;
+    this._autoUpdateInFlight = null;
     this._reconnectAttempts = 0;
     this._readyPromise = null;
   }
@@ -598,10 +616,83 @@ export class CodexNodeClient extends EventEmitter {
       if (res.ok) {
         this.remoteInfo = await res.json();
         this.emit('status', this.getSummary());
+        if (process.env.AGENT_CORD_AUTO_UPDATE !== '0' && this.remoteInfo?.selfUpdateSupported) {
+          const bundle = readRemoteBundleFiles();
+          const nodeDiffers =
+            Boolean(bundle.remoteNodeHash && this.remoteInfo.remoteNodeHash) &&
+            this.remoteInfo.remoteNodeHash !== bundle.remoteNodeHash;
+          const supDiffers =
+            Boolean(bundle.supervisorHash && this.remoteInfo.supervisorHash) &&
+            this.remoteInfo.supervisorHash !== bundle.supervisorHash;
+          if (nodeDiffers || supDiffers) {
+            this.pushSelfUpdate({ force: false }).catch(() => {});
+          }
+        }
       }
     } catch {
       // Direct native codex app-server --listen ws:// does not serve /health; safe to ignore.
     }
+  }
+
+  async pushSelfUpdate({ force = false } = {}) {
+    if (this.config.transport !== 'ws') {
+      return { ok: false, error: 'Local stdio node does not use remote self-update' };
+    }
+    const host = this.config.host;
+    const port = this.config.port || 4871;
+    if (!host) return { ok: false, error: 'Remote host not configured' };
+    if (this._autoUpdateInFlight) return this._autoUpdateInFlight;
+
+    if (!force && Date.now() - this._lastAutoUpdateAttemptAt < AUTO_UPDATE_COOLDOWN_MS) {
+      return { ok: true, skipped: true, reason: 'cooldown' };
+    }
+
+    const bundle = readRemoteBundleFiles();
+    if (!bundle.remoteNodeSource || !bundle.remoteNodeHash) {
+      return { ok: false, error: 'Hub remote-node.mjs source not found' };
+    }
+    if (
+      !force &&
+      this.remoteInfo?.remoteNodeHash === bundle.remoteNodeHash &&
+      (!this.remoteInfo?.supervisorHash || this.remoteInfo.supervisorHash === bundle.supervisorHash)
+    ) {
+      return { ok: true, updated: false, reason: 'already-up-to-date' };
+    }
+
+    this._lastAutoUpdateAttemptAt = Date.now();
+    const job = (async () => {
+      try {
+        const res = await fetch(`http://${host}:${port}/self-update`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.authToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            remoteNodeSource: bundle.remoteNodeSource,
+            remoteNodeHash: bundle.remoteNodeHash,
+            supervisorSource: bundle.supervisorSource,
+            supervisorHash: bundle.supervisorHash,
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return {
+            ok: false,
+            unsupported: res.status === 404,
+            error: body.error || `Remote self-update HTTP ${res.status}`,
+          };
+        }
+        return { ok: true, ...body };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Remote self-update failed' };
+      }
+    })().finally(() => {
+      if (this._autoUpdateInFlight === job) this._autoUpdateInFlight = null;
+    });
+    this._autoUpdateInFlight = job;
+    return job;
   }
 
   async restartCodexAppServer() {
@@ -673,6 +764,9 @@ export class CodexNodeClient extends EventEmitter {
     this._modelsRefreshTimer = setInterval(() => {
       if (!this._stopped && this.status === 'online') {
         this.refreshModels().catch(() => {});
+        if (this.config.transport === 'ws' && this.config.host) {
+          this._fetchRemoteHealth(this.config.host, this.config.port || 4871).catch(() => {});
+        }
       }
     }, MODELS_REFRESH_INTERVAL_MS);
     this._modelsRefreshTimer.unref?.();

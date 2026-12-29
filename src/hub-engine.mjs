@@ -763,6 +763,13 @@ export class HubEngine extends EventEmitter {
     return { ...result, node: this._buildNodeSummary(nodeId) };
   }
 
+  async updateRemoteNode(nodeId, { force = true } = {}) {
+    const codex = this.nodes.get(nodeId);
+    if (!codex) throw new Error(`Unknown node "${nodeId}"`);
+    const result = await codex.pushSelfUpdate({ force });
+    return { ...result, node: this._buildNodeSummary(nodeId) };
+  }
+
   async refreshNodeModels(nodeId = null) {
     const targets = nodeId ? [nodeId] : [...this.nodes.keys()];
     for (const id of targets) {

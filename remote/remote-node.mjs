@@ -10,7 +10,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { arch, homedir, hostname, platform } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
@@ -21,6 +21,26 @@ const PORT = Number(process.env.AGENT_CORD_PORT || 4871);
 const TOKEN = (process.env.AGENT_CORD_TOKEN || '').trim();
 const DEFAULT_CWD = process.env.AGENT_CORD_CWD || homedir();
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const SELF_PATH = fileURLToPath(import.meta.url);
+const SELF_DIR = dirname(SELF_PATH);
+const SUPERVISOR_PATH = join(SELF_DIR, 'supervisor.mjs');
+const IS_GIT_CHECKOUT = existsSync(join(SELF_DIR, '..', '.git'));
+const SELF_UPDATE_ENABLED =
+  process.env.AGENT_CORD_AUTO_UPDATE !== '0' &&
+  (process.env.AGENT_CORD_ALLOW_GIT_SELF_UPDATE === '1' || !IS_GIT_CHECKOUT);
+
+function computeFileSha256(filePath) {
+  try {
+    if (!existsSync(filePath)) return null;
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+const SELF_HASH = computeFileSha256(SELF_PATH);
+let SUPERVISOR_HASH = computeFileSha256(SUPERVISOR_PATH);
+let pendingSelfUpdateRestart = false;
 
 if (!TOKEN) {
   console.error('[agent-cord-node] ERROR: AGENT_CORD_TOKEN environment variable is required.');
@@ -694,7 +714,13 @@ function ensureAppServer() {
           const k2 = parsed.params?.threadId;
           if (k1) activeTurnIds.delete(String(k1));
           if (k2) activeTurnIds.delete(String(k2));
-          if (activeTurnIds.size === 0 && pendingCodexRestartReason) {
+          if (activeTurnIds.size === 0 && pendingSelfUpdateRestart) {
+            setTimeout(() => {
+              if (activeTurnIds.size === 0 && pendingSelfUpdateRestart) {
+                shutdown('self-update');
+              }
+            }, 300).unref?.();
+          } else if (activeTurnIds.size === 0 && pendingCodexRestartReason) {
             const reason = pendingCodexRestartReason;
             setTimeout(() => {
               if (activeTurnIds.size === 0 && pendingCodexRestartReason) {
@@ -1279,6 +1305,151 @@ function serveDownloadRequest(req, res, url) {
   stream.pipe(res);
 }
 
+function readJsonBodyLimited(req, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolveDone, rejectDone) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        rejectDone(Object.assign(new Error('Request body too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8').trim();
+        resolveDone(text ? JSON.parse(text) : {});
+      } catch {
+        rejectDone(Object.assign(new Error('Invalid JSON body'), { status: 400 }));
+      }
+    });
+    req.on('error', (err) => rejectDone(Object.assign(err, { status: 400 })));
+  });
+}
+
+function stageVerifyAndSwapScript(targetPath, sourceText, expectedHash = null) {
+  if (typeof sourceText !== 'string' || sourceText.length < 100 || sourceText.length > 1.5 * 1024 * 1024) {
+    throw Object.assign(new Error('Invalid script payload size'), { status: 400 });
+  }
+  const buf = Buffer.from(sourceText, 'utf8');
+  const nextHash = createHash('sha256').update(buf).digest('hex');
+  if (expectedHash && String(expectedHash).trim().toLowerCase() !== nextHash) {
+    throw Object.assign(new Error(`SHA-256 mismatch (expected ${expectedHash}, got ${nextHash})`), { status: 400 });
+  }
+  const prevHash = computeFileSha256(targetPath);
+  if (prevHash === nextHash) {
+    return { changed: false, prevHash, nextHash };
+  }
+
+  const tmpPath = `${targetPath}.update-${process.pid}-${Date.now()}.mjs`;
+  writeFileSync(tmpPath, buf, { mode: 0o700 });
+  try {
+    const check = spawnSync(process.execPath, ['--check', tmpPath], {
+      encoding: 'utf8',
+      timeout: 8000,
+      windowsHide: true,
+    });
+    if (check.error || check.status !== 0) {
+      const msg = (check.stderr || check.stdout || check.error?.message || 'syntax check failed').trim().slice(0, 240);
+      throw Object.assign(new Error(`Update syntax validation failed: ${msg}`), { status: 422 });
+    }
+    if (existsSync(targetPath)) {
+      try {
+        copyFileSync(targetPath, `${targetPath}.bak`);
+      } catch {
+        // best-effort backup
+      }
+    }
+    try {
+      renameSync(tmpPath, targetPath);
+    } catch {
+      writeFileSync(targetPath, buf, { mode: 0o700 });
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  return { changed: true, prevHash, nextHash };
+}
+
+function handleSelfUpdateRequest(req, res) {
+  if ((req.method || 'GET').toUpperCase() !== 'POST') {
+    res.writeHead(405, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Method not allowed' }));
+    return;
+  }
+  if (!SELF_UPDATE_ENABLED) {
+    res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(
+      JSON.stringify({
+        ok: false,
+        error: IS_GIT_CHECKOUT
+          ? 'Self-update skipped because remote-node.mjs is running inside a git checkout'
+          : 'Self-update disabled by AGENT_CORD_AUTO_UPDATE=0',
+      })
+    );
+    return;
+  }
+  readJsonBodyLimited(req, 2 * 1024 * 1024)
+    .then((body) => {
+      let nodeRes = { changed: false, prevHash: SELF_HASH, nextHash: SELF_HASH };
+      let supRes = { changed: false, prevHash: SUPERVISOR_HASH, nextHash: SUPERVISOR_HASH };
+
+      if (typeof body.supervisorSource === 'string' && body.supervisorSource.trim()) {
+        supRes = stageVerifyAndSwapScript(SUPERVISOR_PATH, body.supervisorSource, body.supervisorHash || null);
+        SUPERVISOR_HASH = supRes.nextHash;
+      }
+      if (typeof body.remoteNodeSource === 'string' && body.remoteNodeSource.trim()) {
+        nodeRes = stageVerifyAndSwapScript(SELF_PATH, body.remoteNodeSource, body.remoteNodeHash || null);
+      }
+
+      const willRestart = nodeRes.changed;
+      const deferred = willRestart && activeTurnIds.size > 0;
+      if (deferred) {
+        pendingSelfUpdateRestart = true;
+      }
+      console.log(
+        `[agent-cord-node] Self-update processed: remoteNode=${nodeRes.changed ? 'updated' : 'unchanged'} supervisor=${supRes.changed ? 'updated' : 'unchanged'} deferred=${deferred}`
+      );
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          updated: nodeRes.changed || supRes.changed,
+          remoteNodeUpdated: nodeRes.changed,
+          supervisorUpdated: supRes.changed,
+          prevHash: nodeRes.prevHash,
+          nextHash: nodeRes.nextHash,
+          supervisorHash: supRes.nextHash,
+          restarting: willRestart && !deferred,
+          deferred,
+          activeTurns: activeTurnIds.size,
+        })
+      );
+      if (willRestart && !deferred) {
+        setTimeout(() => shutdown('self-update'), 250).unref?.();
+      }
+    })
+    .catch((err) => {
+      if (!res.headersSent) {
+        res.writeHead(err?.status || 500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Self-update failed' }));
+      }
+    });
+}
+
 // --- HTTP + WebSocket Server ---
 const server = createServer((req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
@@ -1297,6 +1468,10 @@ const server = createServer((req, res) => {
   }
   if (url.pathname === '/upload') {
     handleUploadRequest(req, res, url);
+    return;
+  }
+  if (url.pathname === '/self-update') {
+    handleSelfUpdateRequest(req, res);
     return;
   }
   if (url.pathname === '/restart-codex') {
@@ -1325,6 +1500,11 @@ const server = createServer((req, res) => {
         codexBinExists: binHealth.codexBinExists,
         codeModeHostPath: binHealth.codeModeHostPath,
         codeModeHostExists: binHealth.codeModeHostExists,
+        remoteNodeHash: SELF_HASH,
+        supervisorHash: SUPERVISOR_HASH,
+        selfUpdateSupported: SELF_UPDATE_ENABLED,
+        isGitCheckout: IS_GIT_CHECKOUT,
+        pendingSelfUpdate: pendingSelfUpdateRestart,
         agyBin: AGY_BIN,
         agyVersion: AGY_VERSION,
         agyAvailable: Boolean(AGY_BIN && AGY_VERSION),
@@ -1577,10 +1757,12 @@ function startListening(bindAddr) {
 
 startListening(BIND);
 
-function shutdown() {
+function shutdown(reason = 'signal') {
   clearInterval(keepaliveTimer);
   clearInterval(binaryWatchdogTimer);
-  for (const c of clients) c.close(1001);
+  const closeCode = reason === 'self-update' ? 1012 : 1001;
+  const closeMsg = reason === 'self-update' ? 'remote-node self-updated' : '';
+  for (const c of clients) c.close(closeCode, closeMsg);
   for (const p of agyWorkers) {
     try {
       p.stdin?.end();
@@ -1602,5 +1784,5 @@ function shutdown() {
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 250).unref();
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
