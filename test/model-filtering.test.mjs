@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { isUnsupportedCodexModel, RETIRED_OR_INTERNAL_CODEX_MODELS } from '../src/codex-client.mjs';
 import { buildCheckpointCallout, classifyTurnError } from '../src/commands.mjs';
-import { DEFAULT_AGY_MODEL, DEFAULT_CODEX_MODEL } from '../src/config.mjs';
+import { DEFAULT_AGY_MODEL, DEFAULT_CODEX_MODEL, findCodeModeHost, isWindowsAppsPath } from '../src/config.mjs';
 import { createHubServer } from '../src/hub.mjs';
 import { CordStore } from '../src/store.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MOCK_CODEX = join(__dirname, 'mock-codex.mjs');
+const REMOTE_NODE = join(__dirname, '..', 'remote', 'remote-node.mjs');
 
 test('isUnsupportedCodexModel excludes retired & internal models while preserving supported models and gpt-reserve', () => {
   for (const retired of [
@@ -170,4 +172,152 @@ test('Hub filters retired/internal models from model/list, preserves gpt-reserve
   assert.ok(!refreshedIds.includes('gpt-6-sol'), 'runtime modelNotFound model must be evicted from catalog');
   assert.ok(refreshedIds.includes('gpt-6.3-astra'));
   assert.ok(refreshedIds.includes('gpt-reserve'));
+});
+
+test('findCodeModeHost locates sibling, macOS bundle, and npm vendor hosts and identifies WindowsApps paths', (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'agent-cord-host-lookup-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1. Sibling layout (Windows %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe)
+  const winDir = join(root, 'win-bin');
+  mkdirSync(winDir, { recursive: true });
+  const winCodex = join(winDir, 'codex.exe');
+  const winHost = join(winDir, 'codex-code-mode-host.exe');
+  writeFileSync(winCodex, '');
+  assert.equal(findCodeModeHost(winCodex, 'win32'), null);
+  writeFileSync(winHost, '');
+  assert.equal(findCodeModeHost(winCodex, 'win32'), winHost);
+
+  // 2. macOS ChatGPT.app nested layout (CodexCLI.app/Contents/MacOS/codex -> ../../../bin/codex-code-mode-host)
+  const macCodexDir = join(root, 'codex-cli', 'CodexCLI.app', 'Contents', 'MacOS');
+  const macBinDir = join(root, 'codex-cli', 'bin');
+  mkdirSync(macCodexDir, { recursive: true });
+  mkdirSync(macBinDir, { recursive: true });
+  const macCodex = join(macCodexDir, 'codex');
+  const macHost = join(macBinDir, 'codex-code-mode-host');
+  writeFileSync(macCodex, '');
+  writeFileSync(macHost, '');
+  assert.equal(findCodeModeHost(macCodex, 'darwin'), macHost);
+
+  // 3. npm @openai/codex/bin/codex.js -> @openai/codex-linux-x64/vendor/<triple>/bin/codex-code-mode-host
+  const npmCodexDir = join(root, 'node_modules', '@openai', 'codex', 'bin');
+  const npmVendorBin = join(root, 'node_modules', '@openai', 'codex-linux-x64', 'vendor', 'x86_64-unknown-linux-musl', 'bin');
+  mkdirSync(npmCodexDir, { recursive: true });
+  mkdirSync(npmVendorBin, { recursive: true });
+  const npmCodex = join(npmCodexDir, 'codex.js');
+  const npmHost = join(npmVendorBin, 'codex-code-mode-host');
+  writeFileSync(npmCodex, '');
+  writeFileSync(npmHost, '');
+  assert.equal(findCodeModeHost(npmCodex, 'linux'), npmHost);
+
+  // 4. MSIX WindowsApps detection
+  assert.equal(isWindowsAppsPath('C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe'), true);
+  assert.equal(isWindowsAppsPath('C:\\Users\\me\\AppData\\Local\\OpenAI\\Codex\\bin\\abc123\\codex.exe'), false);
+});
+
+test('remote-node.mjs /health reports codeModeHostExists and Hub POST /api/nodes/:id/restart-codex recycles cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-cord-restart-codex-'));
+  const token = 'restart-codex-token-123456';
+  const remotePort = 16910 + Math.floor(Math.random() * 200);
+
+  const remoteProc = spawn(process.execPath, [REMOTE_NODE], {
+    env: {
+      ...process.env,
+      AGENT_CORD_TOKEN: token,
+      AGENT_CORD_BIND: '127.0.0.1',
+      AGENT_CORD_PORT: String(remotePort),
+      AGENT_CORD_CODEX_BIN: MOCK_CODEX,
+      AGENT_CORD_CWD: dir,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  t.after(async () => {
+    try {
+      remoteProc.kill('SIGTERM');
+      await new Promise((r) => {
+        if (remoteProc.exitCode !== null) return r();
+        remoteProc.once('exit', r);
+        setTimeout(() => { try { remoteProc.kill('SIGKILL'); } catch {} r(); }, 1000).unref();
+      });
+    } catch {
+      // ignore
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const authHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+  let health = null;
+  for (let i = 0; i < 40; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${remotePort}/health`, { headers: authHeaders, signal: AbortSignal.timeout(600) });
+      if (r.ok) {
+        health = await r.json();
+        break;
+      }
+    } catch {
+      // wait
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  assert.ok(health?.ok, 'remote-node /health should respond');
+  assert.equal(health.codexBinExists, true);
+  assert.equal(typeof health.codeModeHostExists, 'boolean');
+
+  const store = new CordStore(join(dir, 'cord.db'));
+  const config = {
+    version: 1,
+    host: '127.0.0.1',
+    port: 0,
+    tailscaleIp: '127.0.0.1',
+    authToken: token,
+    defaults: {
+      model: 'gpt-5.3-codex',
+      effort: 'low',
+      serviceTier: 'default',
+      sandbox: 'workspace-write',
+      approvalPolicy: 'never',
+    },
+    nodes: {
+      win: {
+        id: 'win',
+        label: 'Remote Win',
+        short: 'WIN',
+        os: 'windows',
+        transport: 'ws',
+        host: '127.0.0.1',
+        port: remotePort,
+        defaultCwd: dir,
+        enabled: true,
+      },
+    },
+  };
+  const hub = createHubServer({ config, store, writePid: false });
+  t.after(async () => {
+    await hub.stop();
+  });
+  await hub.start();
+  const base = `http://127.0.0.1:${hub.server.address().port}`;
+  await hub.engine.nodes.get('win').ensureReady(5000);
+
+  // Call Hub API POST /api/nodes/win/restart-codex -> recycles remote app-server and Hub auto-reconnects
+  const restartRes = await fetch(`${base}/api/nodes/win/restart-codex`, { method: 'POST', headers: authHeaders });
+  assert.equal(restartRes.status, 200);
+  const restartData = await restartRes.json();
+  assert.equal(restartData.ok, true);
+  assert.equal(restartData.codexBinExists, true);
+
+  // Wait for Hub WS client to reconnect cleanly and run a turn
+  await new Promise((r) => setTimeout(r, 250));
+  await hub.engine.nodes.get('win').ensureReady(8000);
+  const ch = hub.engine.createChannel({ name: 'after-restart', nodeId: 'win', models: ['gpt-5.3-codex'], effort: 'low' });
+  const sendRes = await fetch(`${base}/api/channels/${ch.id}/send`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ message: 'hello after codex restart', wait: true }),
+  });
+  assert.equal(sendRes.status, 200);
+  const sendData = await sendRes.json();
+  assert.equal(sendData.status, 'completed');
+  assert.match(sendData.replyMessage.content, /hello after codex restart/);
 });

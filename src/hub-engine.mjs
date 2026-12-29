@@ -292,6 +292,7 @@ export class HubEngine extends EventEmitter {
     this.pausedQueues = new Set(); // channelId -> auto-drain paused (e.g. after stop/error/restart)
     this.drainingChannels = new Set(); // channelId -> currently popping/starting queued turn
     this.drainTimers = new Map(); // channelId -> timeout handle
+    this._lastCodexAutoRestartAt = new Map(); // nodeId -> ms timestamp throttle for missing code-mode host auto-heal
     this.usageCache = { fetchedAt: 0, providers: null };
     this._usageInFlight = null;
     this._usageInFlightStartedAt = 0;
@@ -753,6 +754,13 @@ export class HubEngine extends EventEmitter {
     codex.reconnect();
     agy?.refresh().catch(() => {});
     return this._buildNodeSummary(nodeId);
+  }
+
+  async restartNodeCodex(nodeId) {
+    const codex = this.nodes.get(nodeId);
+    if (!codex) throw new Error(`Unknown node "${nodeId}"`);
+    const result = await codex.restartCodexAppServer();
+    return { ...result, node: this._buildNodeSummary(nodeId) };
   }
 
   async refreshNodeModels(nodeId = null) {
@@ -5435,6 +5443,24 @@ export class HubEngine extends EventEmitter {
       content = content.trim() ? `${content.trimEnd()}\n\n${callout}` : callout;
     } else if (!content && fallbackError) {
       content = fallbackError;
+    }
+
+    // Detect stale WindowsApps MSIX binary missing codex-code-mode-host and auto-recycle remote app-server
+    if (turnState.provider === 'codex' && turnState.nodeId) {
+      const diagText = [
+        fallbackError,
+        content,
+        ...(activities || []).map((a) => `${a.output || ''} ${a.summary || ''}`),
+      ]
+        .filter(Boolean)
+        .join('\n');
+      if (/failed to spawn code-mode host\b[\s\S]{0,400}host executable was not found/i.test(diagText)) {
+        const lastAt = this._lastCodexAutoRestartAt.get(turnState.nodeId) || 0;
+        if (Date.now() - lastAt > 120_000) {
+          this._lastCodexAutoRestartAt.set(turnState.nodeId, Date.now());
+          this.restartNodeCodex(turnState.nodeId).catch(() => {});
+        }
+      }
     }
 
     if (turnState.ephemeral) {

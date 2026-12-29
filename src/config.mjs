@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export const DATA_DIR = process.env.AGENT_CORD_HOME || join(homedir(), '.agent-cord');
 export const CONFIG_PATH = join(DATA_DIR, 'config.json');
@@ -163,26 +163,103 @@ function detectTailscaleIp() {
   return null;
 }
 
+export function isWindowsAppsPath(p) {
+  return /[\\/]WindowsApps[\\/]/i.test(String(p || ''));
+}
+
+export function findCodeModeHost(codexBin, plat = process.platform) {
+  if (!codexBin || !/[\\/]/.test(codexBin)) return null;
+  const hostName = plat === 'win32' ? 'codex-code-mode-host.exe' : 'codex-code-mode-host';
+  let resolvedBin = codexBin;
+  try {
+    if (existsSync(codexBin)) resolvedBin = realpathSync(codexBin);
+  } catch {
+    // keep raw path
+  }
+  const bases = resolvedBin !== codexBin ? [dirname(resolvedBin), dirname(codexBin)] : [dirname(codexBin)];
+  const checked = new Set();
+  const tryPath = (cand) => {
+    if (!cand || checked.has(cand)) return null;
+    checked.add(cand);
+    try {
+      if (existsSync(cand)) return cand;
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+  for (const dir of bases) {
+    for (const rel of [
+      hostName,
+      join('bin', hostName),
+      join('..', 'bin', hostName),
+      join('..', '..', 'bin', hostName),
+      join('..', '..', '..', 'bin', hostName),
+    ]) {
+      const hit = tryPath(resolve(dir, rel));
+      if (hit) return hit;
+    }
+    try {
+      const scopeDir = resolve(dir, '..', '..');
+      if (existsSync(scopeDir) && basename(scopeDir).toLowerCase() === '@openai') {
+        for (const pkg of readdirSync(scopeDir)) {
+          if (!/^codex-/i.test(pkg)) continue;
+          const vendorDir = join(scopeDir, pkg, 'vendor');
+          if (!existsSync(vendorDir)) continue;
+          for (const triple of readdirSync(vendorDir)) {
+            const hit = tryPath(join(vendorDir, triple, 'bin', hostName));
+            if (hit) return hit;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 export function detectLocalCodexBin() {
   if (process.env.AGENT_CORD_CODEX_BIN && existsSync(process.env.AGENT_CORD_CODEX_BIN)) {
     return process.env.AGENT_CORD_CODEX_BIN;
   }
-  const candidates =
-    process.platform === 'win32'
-      ? [
-          join(homedir(), '.codex', 'plugins', '.plugin-appserver', 'codex.exe'),
-          join(homedir(), '.codex', '.sandbox-bin', 'codex.exe'),
-          join(homedir(), '.local', 'bin', 'codex.exe'),
-        ]
-      : [
-          join(homedir(), '.local/bin/codex'),
-          '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
-          '/opt/homebrew/bin/codex',
-          '/usr/local/bin/codex',
-        ];
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
+  const candidates = [];
+  const pushUnique = (p) => {
+    if (p && existsSync(p) && !candidates.includes(p)) candidates.push(p);
+  };
+  if (process.platform === 'win32') {
+    try {
+      const codexBinRoot = join(process.env.LOCALAPPDATA || '', 'OpenAI', 'Codex', 'bin');
+      if (existsSync(codexBinRoot)) {
+        for (const entry of readdirSync(codexBinRoot)) {
+          pushUnique(join(codexBinRoot, entry, 'codex.exe'));
+        }
+      }
+    } catch {
+      // ignore
+    }
+    for (const p of [
+      join(homedir(), '.codex', 'plugins', '.plugin-appserver', 'codex.exe'),
+      join(homedir(), '.codex', '.sandbox-bin', 'codex.exe'),
+      join(process.env.LOCALAPPDATA || '', 'Programs', 'codex', 'codex.exe'),
+      join(homedir(), '.local', 'bin', 'codex.exe'),
+    ]) {
+      pushUnique(p);
+    }
+  } else {
+    for (const p of [
+      join(homedir(), '.local/bin/codex'),
+      '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+      '/opt/homebrew/bin/codex',
+      '/usr/local/bin/codex',
+    ]) {
+      pushUnique(p);
+    }
   }
+  // Prefer candidates that have a companion codex-code-mode-host executable
+  const withHost = candidates.find((p) => Boolean(findCodeModeHost(p)));
+  if (withHost) return withHost;
+  if (candidates.length > 0) return candidates[0];
   return 'codex';
 }
 

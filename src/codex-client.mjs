@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
+import { detectLocalCodexBin, findCodeModeHost } from './config.mjs';
 
 const RPC_TIMEOUT_MS = 30_000;
 const MODELS_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
@@ -600,6 +601,45 @@ export class CodexNodeClient extends EventEmitter {
       }
     } catch {
       // Direct native codex app-server --listen ws:// does not serve /health; safe to ignore.
+    }
+  }
+
+  async restartCodexAppServer() {
+    if (this.config.transport === 'stdio') {
+      const curBin = this.config.codexBin;
+      if (curBin && /[\\/]/.test(curBin) && (!existsSync(curBin) || !findCodeModeHost(curBin))) {
+        const fresh = detectLocalCodexBin();
+        if (fresh && fresh !== curBin) {
+          this.config.codexBin = fresh;
+        }
+      }
+      this.reconnect();
+      return { ok: true, transport: 'stdio', codexBin: this.config.codexBin };
+    }
+
+    const host = this.config.host;
+    const port = this.config.port || 4871;
+    if (!host) return { ok: false, error: 'Remote host not configured' };
+
+    try {
+      const res = await fetch(`http://${host}:${port}/restart-codex`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.authToken}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          unsupported: res.status === 404,
+          error: body.error || `Remote restart-codex HTTP ${res.status}`,
+        };
+      }
+      this.remoteInfo = { ...(this.remoteInfo || {}), ...body };
+      this.emit('status', this.getSummary());
+      return { ok: true, ...body };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Remote restart-codex failed' };
     }
   }
 

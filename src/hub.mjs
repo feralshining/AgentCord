@@ -1375,7 +1375,7 @@ export function createHubServer({
         return sendJson(res, 200, { models: engine.getModelCatalog(nodeId) });
       }
 
-      const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)(\/reconnect|\/refresh-models|\/media|\/uploads|\/files|\/codex-threads)?$/);
+      const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)(\/reconnect|\/refresh-models|\/restart-codex|\/media|\/uploads|\/files|\/codex-threads)?$/);
       if (nodeMatch) {
         if (!assertAdmin(auth, res)) return;
         const nodeId = decodeURIComponent(nodeMatch[1]);
@@ -1399,6 +1399,10 @@ export function createHubServer({
         if (method === 'POST' && nodeMatch[2] === '/refresh-models') {
           const node = await engine.refreshNodeModels(nodeId);
           return sendJson(res, 200, { node, models: node?.models || [] });
+        }
+        if (method === 'POST' && nodeMatch[2] === '/restart-codex') {
+          const result = await engine.restartNodeCodex(nodeId);
+          return sendJson(res, result.ok ? 200 : 502, result);
         }
         if (method === 'POST' && nodeMatch[2] === '/uploads') {
           const nodeCfg = config.nodes?.[nodeId];

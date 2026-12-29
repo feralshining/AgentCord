@@ -13,7 +13,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { arch, homedir, hostname, platform } from 'node:os';
-import { basename, extname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const BIND = process.env.AGENT_CORD_BIND || '0.0.0.0';
@@ -62,7 +62,67 @@ function compareVersionDesc(a, b) {
   return 0;
 }
 
-function detectWindowsAppxCodexBin() {
+function isWindowsAppsPath(p) {
+  return /[\\/]WindowsApps[\\/]/i.test(String(p || ''));
+}
+
+function findCodeModeHost(codexBin) {
+  if (!codexBin || !/[\\/]/.test(codexBin)) return null;
+  const hostName = platform() === 'win32' ? 'codex-code-mode-host.exe' : 'codex-code-mode-host';
+  let resolvedBin = codexBin;
+  try {
+    if (existsSync(codexBin)) resolvedBin = realpathSync(codexBin);
+  } catch {
+    // keep raw path
+  }
+  const bases = resolvedBin !== codexBin ? [dirname(resolvedBin), dirname(codexBin)] : [dirname(codexBin)];
+  const checked = new Set();
+  const tryPath = (cand) => {
+    if (!cand || checked.has(cand)) return null;
+    checked.add(cand);
+    try {
+      if (existsSync(cand)) return cand;
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+  for (const dir of bases) {
+    for (const rel of [
+      hostName,
+      join('bin', hostName),
+      join('..', 'bin', hostName),
+      join('..', '..', 'bin', hostName),
+      join('..', '..', '..', 'bin', hostName),
+    ]) {
+      const hit = tryPath(resolve(dir, rel));
+      if (hit) return hit;
+    }
+    try {
+      const scopeDir = resolve(dir, '..', '..');
+      if (existsSync(scopeDir) && basename(scopeDir).toLowerCase() === '@openai') {
+        for (const pkg of readdirSync(scopeDir)) {
+          if (!/^codex-/i.test(pkg)) continue;
+          const vendorDir = join(scopeDir, pkg, 'vendor');
+          if (!existsSync(vendorDir)) continue;
+          for (const triple of readdirSync(vendorDir)) {
+            const hit = tryPath(join(vendorDir, triple, 'bin', hostName));
+            if (hit) return hit;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function detectWindowsAppxCodexBins() {
+  const results = [];
+  const pushHit = (p) => {
+    if (p && existsSync(p) && !results.includes(p)) results.push(p);
+  };
   // 1. PowerShell Get-AppxPackage works even when C:\Program Files\WindowsApps denies directory listing
   try {
     const psScript = [
@@ -79,8 +139,7 @@ function detectWindowsAppxCodexBin() {
       '    }',
       '  }',
       '})',
-      "$best = $hits | Sort-Object @{Expression='Preferred';Descending=$true}, @{Expression='Primary';Descending=$false}, @{Expression='Ver';Descending=$true} | Select-Object -First 1",
-      'if ($best) { Write-Output $best.Path }',
+      "$hits | Sort-Object @{Expression='Preferred';Descending=$true}, @{Expression='Primary';Descending=$false}, @{Expression='Ver';Descending=$true} | ForEach-Object { Write-Output $_.Path }",
     ].join('; ');
     const psBin = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const probe = spawnSync(
@@ -88,12 +147,9 @@ function detectWindowsAppxCodexBin() {
       ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', psScript],
       { encoding: 'utf8', timeout: 12_000, windowsHide: true }
     );
-    const found = (probe.stdout || '')
-      .trim()
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find((l) => l && existsSync(l));
-    if (found) return found;
+    for (const line of (probe.stdout || '').trim().split(/\r?\n/)) {
+      pushHit(line.trim());
+    }
   } catch {
     // ignore and try direct WindowsApps directory scan
   }
@@ -111,14 +167,13 @@ function detectWindowsAppxCodexBin() {
           return compareVersionDesc(a.split('_')[1], b.split('_')[1]);
         });
       for (const dir of dirs) {
-        const candidate = join(winAppsDir, dir, 'app', 'resources', 'codex.exe');
-        if (existsSync(candidate)) return candidate;
+        pushHit(join(winAppsDir, dir, 'app', 'resources', 'codex.exe'));
       }
     }
   } catch {
     // ignore permission errors on WindowsApps
   }
-  return null;
+  return results;
 }
 
 function detectCodexBin() {
@@ -169,8 +224,9 @@ function detectCodexBin() {
     ]) {
       pushUnique(p);
     }
-    const appxBin = detectWindowsAppxCodexBin();
-    if (appxBin) pushUnique(appxBin);
+    for (const appxBin of detectWindowsAppxCodexBins()) {
+      pushUnique(appxBin);
+    }
   } else {
     for (const p of [
       join(homedir(), '.local', 'bin', 'codex'),
@@ -198,14 +254,30 @@ function detectCodexBin() {
     // ignore
   }
 
-  // Pick the highest runnable version across all discovered binaries
+  // Pick the best runnable binary:
+  // 1) companion codex-code-mode-host present (required for code_mode_only models)
+  // 2) highest codex version
+  // 3) non-MSIX user-level runtime preferred on ties (immune to Windows Store folder replacement)
   const runnable = [];
   for (const p of candidates) {
     const ver = probeBinaryVersion(p);
-    if (ver) runnable.push({ path: p, version: ver });
+    if (ver) {
+      runnable.push({
+        path: p,
+        version: ver,
+        hasHost: Boolean(findCodeModeHost(p)),
+        isMsix: isWindowsAppsPath(p),
+      });
+    }
   }
   if (runnable.length > 0) {
-    runnable.sort((a, b) => compareVersionDesc(a.version, b.version));
+    runnable.sort((a, b) => {
+      if (a.hasHost !== b.hasHost) return Number(b.hasHost) - Number(a.hasHost);
+      const verDiff = compareVersionDesc(a.version, b.version);
+      if (verDiff !== 0) return verDiff;
+      if (a.isMsix !== b.isMsix) return Number(a.isMsix) - Number(b.isMsix);
+      return 0;
+    });
     return runnable[0].path;
   }
   if (candidates.length > 0) return candidates[0];
@@ -316,12 +388,13 @@ class WsClient {
     this.socket.write(encodeWsFrame(0x9, payload));
   }
 
-  close(code = 1000) {
+  close(code = 1000, reason = '') {
     if (this.closed) return;
     try {
-      const b = Buffer.alloc(2);
-      b.writeUInt16BE(code, 0);
-      this.socket.write(encodeWsFrame(0x8, b));
+      const codeBuf = Buffer.alloc(2);
+      codeBuf.writeUInt16BE(code, 0);
+      const reasonBuf = reason ? Buffer.from(String(reason).slice(0, 120), 'utf8') : Buffer.alloc(0);
+      this.socket.write(encodeWsFrame(0x8, Buffer.concat([codeBuf, reasonBuf])));
     } catch {
       // ignore
     }
@@ -414,38 +487,118 @@ class WsClient {
 // --- Persistent Codex App-Server Supervisor & Remote AGY Pool ---
 let CODEX_BIN = detectCodexBin();
 let CODEX_VERSION = probeBinaryVersion(CODEX_BIN) || 'unknown';
+let CODEX_CODE_MODE_HOST = findCodeModeHost(CODEX_BIN);
 const AGY_BIN = detectAgyBin();
 const AGY_VERSION = probeBinaryVersion(AGY_BIN);
 const agyWorkers = new Set();
 
+function getCodexBinaryHealth() {
+  const codexBinExists = Boolean(CODEX_BIN && (!/[\\/]/.test(CODEX_BIN) || existsSync(CODEX_BIN)));
+  const currentHost = CODEX_CODE_MODE_HOST && existsSync(CODEX_CODE_MODE_HOST)
+    ? CODEX_CODE_MODE_HOST
+    : findCodeModeHost(CODEX_BIN);
+  if (currentHost && !CODEX_CODE_MODE_HOST) {
+    CODEX_CODE_MODE_HOST = currentHost;
+  }
+  return {
+    codexBin: CODEX_BIN,
+    codexVersion: CODEX_VERSION,
+    codexBinExists,
+    codeModeHostPath: currentHost || CODEX_CODE_MODE_HOST || null,
+    codeModeHostExists: Boolean(currentHost && existsSync(currentHost)),
+  };
+}
+
 function refreshCodexBinIfNeeded(force = false) {
-  const missing =
-    force ||
+  const missingBin =
     !CODEX_BIN ||
     CODEX_BIN === 'codex.cmd' ||
     CODEX_BIN === 'codex' ||
     (/[\\/]/.test(CODEX_BIN) && !existsSync(CODEX_BIN));
-  if (!missing) return;
+  const missingHost = Boolean(CODEX_CODE_MODE_HOST && !existsSync(CODEX_CODE_MODE_HOST));
+  if (!force && !missingBin && !missingHost) return false;
+  const prevBin = CODEX_BIN;
+  const prevHost = CODEX_CODE_MODE_HOST;
   const next = detectCodexBin();
-  if (next && next !== CODEX_BIN) {
-    console.log(`[agent-cord-node] Updated codexBin: ${CODEX_BIN} -> ${next}`);
+  if (next) {
     CODEX_BIN = next;
     CODEX_VERSION = probeBinaryVersion(CODEX_BIN) || 'unknown';
+    CODEX_CODE_MODE_HOST = findCodeModeHost(CODEX_BIN);
+    if (next !== prevBin || CODEX_CODE_MODE_HOST !== prevHost) {
+      console.log(`[agent-cord-node] Updated codexBin: ${prevBin} -> ${next} (host=${CODEX_CODE_MODE_HOST || 'none'})`);
+      return true;
+    }
   } else if (CODEX_VERSION === 'unknown') {
     CODEX_VERSION = probeBinaryVersion(CODEX_BIN) || 'unknown';
   }
+  return false;
 }
 
 let child = null;
 let stdoutBuf = '';
 let cachedInitResult = null;
 let pendingInitRpcId = null;
+const activeTurnIds = new Set();
+let pendingCodexRestartReason = null;
 const clients = new Set();
 
 function broadcast(line) {
   for (const c of clients) {
     c.sendText(line);
   }
+}
+
+function restartCodexAppServer(reason = 'manual') {
+  pendingCodexRestartReason = null;
+  activeTurnIds.clear();
+  refreshCodexBinIfNeeded(true);
+  if (child) {
+    const oldChild = child;
+    child = null;
+    cachedInitResult = null;
+    pendingInitRpcId = null;
+    stdoutBuf = '';
+    try {
+      oldChild.stdin?.end();
+      oldChild.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  } else {
+    cachedInitResult = null;
+    pendingInitRpcId = null;
+    stdoutBuf = '';
+  }
+  console.log(`[agent-cord-node] Restarting codex app-server (${reason}) -> ${CODEX_BIN} (${CODEX_VERSION})`);
+  for (const c of [...clients]) {
+    c.close(1012, `codex-app-server restarted (${reason})`);
+  }
+  return getCodexBinaryHealth();
+}
+
+function checkStaleCodexBinary() {
+  if (!child || child.killed || child.exitCode !== null) return null;
+  const explicitEnv = process.env.AGENT_CORD_CODEX_BIN;
+  if (explicitEnv && existsSync(explicitEnv) && CODEX_BIN === explicitEnv) return null;
+
+  if (/[\\/]/.test(CODEX_BIN) && !existsSync(CODEX_BIN)) {
+    return 'codex binary removed from disk (package update)';
+  }
+  if (CODEX_CODE_MODE_HOST && !existsSync(CODEX_CODE_MODE_HOST)) {
+    return 'codex-code-mode-host removed from disk (package update)';
+  }
+  if (!CODEX_CODE_MODE_HOST && isWindowsAppsPath(CODEX_BIN)) {
+    const hostNow = findCodeModeHost(CODEX_BIN);
+    if (hostNow) {
+      CODEX_CODE_MODE_HOST = hostNow;
+    } else {
+      const candidate = detectCodexBin();
+      if (candidate && candidate !== CODEX_BIN && findCodeModeHost(candidate)) {
+        return 'better codex binary with code-mode-host available';
+      }
+    }
+  }
+  return null;
 }
 
 function buildRemoteAppServerArgs() {
@@ -522,15 +675,33 @@ function ensureAppServer() {
       const line = stdoutBuf.slice(0, idx).trim();
       stdoutBuf = stdoutBuf.slice(idx + 1);
       if (!line) continue;
-      if (pendingInitRpcId !== null) {
-        try {
-          const parsed = JSON.parse(line);
-          if (parsed.id === pendingInitRpcId && parsed.result !== undefined) {
-            cachedInitResult = parsed.result;
-            pendingInitRpcId = null;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        parsed = null;
+      }
+      if (parsed) {
+        if (pendingInitRpcId !== null && parsed.id === pendingInitRpcId && parsed.result !== undefined) {
+          cachedInitResult = parsed.result;
+          pendingInitRpcId = null;
+        }
+        if (parsed.method === 'turn/started') {
+          const k = parsed.params?.turn?.id || parsed.params?.threadId;
+          if (k) activeTurnIds.add(String(k));
+        } else if (parsed.method === 'turn/completed') {
+          const k1 = parsed.params?.turn?.id;
+          const k2 = parsed.params?.threadId;
+          if (k1) activeTurnIds.delete(String(k1));
+          if (k2) activeTurnIds.delete(String(k2));
+          if (activeTurnIds.size === 0 && pendingCodexRestartReason) {
+            const reason = pendingCodexRestartReason;
+            setTimeout(() => {
+              if (activeTurnIds.size === 0 && pendingCodexRestartReason) {
+                restartCodexAppServer(reason);
+              }
+            }, 300).unref?.();
           }
-        } catch {
-          // ignore
         }
       }
       broadcast(line);
@@ -549,6 +720,7 @@ function ensureAppServer() {
       child = null;
       cachedInitResult = null;
       pendingInitRpcId = null;
+      activeTurnIds.clear();
     }
     if (code !== 0) refreshCodexBinIfNeeded(true);
   });
@@ -1127,7 +1299,19 @@ const server = createServer((req, res) => {
     handleUploadRequest(req, res, url);
     return;
   }
+  if (url.pathname === '/restart-codex') {
+    if ((req.method || 'GET').toUpperCase() !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      return;
+    }
+    const health = restartCodexAppServer('api');
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: true, ...health }));
+    return;
+  }
   if (url.pathname === '/health') {
+    const binHealth = getCodexBinaryHealth();
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(
       JSON.stringify({
@@ -1136,14 +1320,18 @@ const server = createServer((req, res) => {
         hostname: hostname(),
         os: platform(),
         arch: arch(),
-        codexBin: CODEX_BIN,
-        codexVersion: CODEX_VERSION,
+        codexBin: binHealth.codexBin,
+        codexVersion: binHealth.codexVersion,
+        codexBinExists: binHealth.codexBinExists,
+        codeModeHostPath: binHealth.codeModeHostPath,
+        codeModeHostExists: binHealth.codeModeHostExists,
         agyBin: AGY_BIN,
         agyVersion: AGY_VERSION,
         agyAvailable: Boolean(AGY_BIN && AGY_VERSION),
         defaultCwd: DEFAULT_CWD,
         uptimeSec: Math.floor(process.uptime()),
         appServerAlive: Boolean(child && !child.killed && child.exitCode === null),
+        activeTurns: activeTurnIds.size,
         connectedHubs: clients.size,
       })
     );
@@ -1359,6 +1547,18 @@ const keepaliveTimer = setInterval(() => {
 }, 25_000);
 keepaliveTimer.unref?.();
 
+// Periodic binary health check: auto-recycle codex app-server if MSIX Store update deleted the running package
+const binaryWatchdogTimer = setInterval(() => {
+  const staleReason = checkStaleCodexBinary();
+  if (!staleReason) return;
+  if (activeTurnIds.size === 0) {
+    restartCodexAppServer(staleReason);
+  } else {
+    pendingCodexRestartReason = staleReason;
+  }
+}, 60_000);
+binaryWatchdogTimer.unref?.();
+
 function startListening(bindAddr) {
   server.once('error', (err) => {
     if (err.code === 'EADDRNOTAVAIL' && bindAddr !== '0.0.0.0') {
@@ -1379,6 +1579,7 @@ startListening(BIND);
 
 function shutdown() {
   clearInterval(keepaliveTimer);
+  clearInterval(binaryWatchdogTimer);
   for (const c of clients) c.close(1001);
   for (const p of agyWorkers) {
     try {
