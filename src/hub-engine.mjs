@@ -53,6 +53,7 @@ import {
   saveConfig,
   validateNodeId,
 } from './config.mjs';
+import { normalizeNotificationsConfig, sendNotification } from './notifier.mjs';
 import {
   computeTokenDelta,
   normalizeModels,
@@ -742,10 +743,59 @@ export class HubEngine extends EventEmitter {
     if (patch.publicBaseUrl !== undefined) {
       this.config.publicBaseUrl = normalizePublicBaseUrl(patch.publicBaseUrl);
     }
+    if (patch.notifications !== undefined) {
+      this.config.notifications = normalizeNotificationsConfig(patch.notifications, this.config.notifications);
+    }
     this._persistConfig();
     const sanitized = sanitizeConfigForClient(this.config);
     this._broadcast('config:update', sanitized);
     return sanitized;
+  }
+
+  _getHubBaseUrl() {
+    const pub = typeof this.config.publicBaseUrl === 'string' ? this.config.publicBaseUrl.trim().replace(/\/+$/, '') : '';
+    if (pub) return pub;
+    const host = this.config.tailscaleIp || '127.0.0.1';
+    return `http://${host}:${this.config.port || 4870}`;
+  }
+
+  async sendTestNotification(overrideCfg = null) {
+    const cfg = overrideCfg
+      ? normalizeNotificationsConfig(overrideCfg, this.config.notifications)
+      : this.config.notifications;
+    return await sendNotification(
+      cfg,
+      {
+        event: 'test',
+        title: 'AgentCord 알림 연결 완료',
+        message: '모바일 푸시 알림이 정상 연결되었습니다. HANDOFF·완료·오류 발생 시 즉시 알려드립니다.',
+        priority: 'high',
+        tags: 'bell,white_check_mark',
+      },
+      { hubBaseUrl: this._getHubBaseUrl() }
+    );
+  }
+
+  _notifyEvent(eventType, { channelId = '', channelName = '', title = '', message = '', priority = 'default', tags = 'bell' } = {}) {
+    const nCfg = this.config.notifications;
+    if (!nCfg?.enabled || !nCfg?.url) return;
+    if (nCfg.events && nCfg.events[eventType] === false) return;
+    const chLabel = channelName ? `#${channelName}` : 'AgentCord';
+    sendNotification(
+      nCfg,
+      {
+        event: eventType,
+        channelId,
+        channelName,
+        title: title || `[${chLabel}] 알림`,
+        message,
+        priority,
+        tags,
+      },
+      { hubBaseUrl: this._getHubBaseUrl() }
+    ).catch((err) => {
+      this.log?.warn?.(`[notifier] ${eventType} failed: ${err?.message || err}`);
+    });
   }
 
   reconnectNode(nodeId) {
@@ -5538,9 +5588,22 @@ export class HubEngine extends EventEmitter {
       if (this.store.listQueue(turnState.channelId).length > 0) {
         this._pauseQueueWithReason(turnState.channelId, `이전 턴이 완료되지 않아(${finalStatus})`);
       }
+      if (finalStatus === 'failed' || finalStatus === 'policy_blocked') {
+        const errCh = this.store.getChannel(turnState.channelId);
+        this._notifyEvent('error', {
+          channelId: turnState.channelId,
+          channelName: errCh?.name || '',
+          title: `[#${errCh?.name || 'AgentCord'}] 오류 (${turnState.nodeId})`,
+          message: fallbackError || content || `턴 실패 (${finalStatus})`,
+          priority: 'high',
+          tags: 'warning',
+        });
+      }
     } else if (finalStatus === 'completed') {
       this._scheduleQueueDrain(turnState.channelId, 260);
+      let dispatchedOrNotified = false;
       if (turnState.isAutoDispatched && turnState.dispatchBatchId) {
+        dispatchedOrNotified = true;
         this._onDispatchedWorkerSettled(turnState, finalStatus, content);
       } else {
         const latestChForDispatch = this.store.getChannel(turnState.channelId);
@@ -5552,8 +5615,19 @@ export class HubEngine extends EventEmitter {
               normalizeModelId(latestChForDispatch.orchestrator.model) === normalizeModelId(turnState.model)
           );
         if (effectiveOrchAutoDispatch && !turnState.isAutoDispatched && content.trim()) {
-          this._scheduleOrchestratorAutoDispatch(turnState, content);
+          dispatchedOrNotified = Boolean(this._scheduleOrchestratorAutoDispatch(turnState, content));
         }
+      }
+      if (!dispatchedOrNotified && content.trim()) {
+        const repCh = this.store.getChannel(turnState.channelId);
+        this._notifyEvent('reply', {
+          channelId: turnState.channelId,
+          channelName: repCh?.name || '',
+          title: `[#${repCh?.name || 'AgentCord'}] 응답 완료 (${turnState.nodeId})`,
+          message: content,
+          priority: 'default',
+          tags: 'speech_balloon',
+        });
       }
     }
     this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(turnState.channelId)));
@@ -5627,11 +5701,11 @@ export class HubEngine extends EventEmitter {
     }
     const uniqueNodes = [...new Set(targetNodeIds)];
     if (uniqueNodes.length === 0) {
+      const isHandoff = hasStandaloneMarker(content, '<!-- HANDOFF -->') || hasStandaloneMarker(content, GOAL_BLOCKED_MARKER);
+      const isDone = hasStandaloneMarker(content, '<!-- DONE -->') || hasStandaloneMarker(content, GOAL_COMPLETE_MARKER);
       if (existingLoop && prevRound > 0) {
         this.activeOrchestratorLoops.delete(ch.id);
-        const pauseReason = hasStandaloneMarker(content, '<!-- HANDOFF -->')
-          ? '사용자 확인(HANDOFF) 대기'
-          : '작업 완료/일시정지';
+        const pauseReason = isHandoff ? '사용자 확인(HANDOFF) 대기' : '작업 완료/일시정지';
         this.postNote({
           channelId: ch.id,
           authorKind: 'system',
@@ -5640,7 +5714,29 @@ export class HubEngine extends EventEmitter {
         });
         this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(ch.id)));
       }
-      return;
+      if (isHandoff) {
+        this._notifyEvent('handoff', {
+          channelId: ch.id,
+          channelName: ch.name,
+          title: `[#${ch.name}] HANDOFF 확인 요청`,
+          message: content,
+          priority: 'urgent',
+          tags: 'rotating_light,bell',
+        });
+        return true;
+      }
+      if (isDone || (existingLoop && prevRound > 0)) {
+        this._notifyEvent('done', {
+          channelId: ch.id,
+          channelName: ch.name,
+          title: `[#${ch.name}] 자율 실행 완료 (Round ${prevRound || 1}/${maxRounds})`,
+          message: content,
+          priority: 'high',
+          tags: 'white_check_mark',
+        });
+        return true;
+      }
+      return false;
     }
 
     const nextRound = prevRound + 1;
@@ -5653,7 +5749,15 @@ export class HubEngine extends EventEmitter {
         message: `🧭 설계자 자율 실행 최대 라운드(${maxRounds}/${maxRounds})에 도달해 일시정지했습니다.`,
       });
       this._broadcast('channel:upsert', this._enrichChannel(this.store.getChannel(ch.id)));
-      return;
+      this._notifyEvent('done', {
+        channelId: ch.id,
+        channelName: ch.name,
+        title: `[#${ch.name}] 최대 라운드 도달 (${maxRounds}/${maxRounds})`,
+        message: content,
+        priority: 'high',
+        tags: 'checkered_flag',
+      });
+      return true;
     }
 
     const loop = {
@@ -5675,6 +5779,7 @@ export class HubEngine extends EventEmitter {
       this._dispatchOrchestratorWorkers(ch.id, turnState, content, uniqueNodes, loop).catch(() => {});
     }, 150);
     timer.unref?.();
+    return true;
   }
 
   _onDispatchedWorkerSettled(turnState, finalStatus, content) {

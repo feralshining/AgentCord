@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { defaultNotificationsConfig, normalizeNotificationsConfig, sanitizeNotificationsForClient } from './notifier.mjs';
 
 export const DATA_DIR = process.env.AGENT_CORD_HOME || join(homedir(), '.agent-cord');
 export const CONFIG_PATH = join(DATA_DIR, 'config.json');
@@ -330,6 +331,7 @@ export function defaultConfig(platform = process.platform) {
     tailscaleIp: tsIp,
     publicBaseUrl: '',
     authToken: randomBytes(24).toString('hex'),
+    notifications: defaultNotificationsConfig(),
     defaults: {
       model: DEFAULT_CODEX_MODEL,
       effort: 'medium',
@@ -399,10 +401,19 @@ export function loadConfig(configPath = CONFIG_PATH) {
       publicBaseUrl = '';
     }
   }
+  let notifications = defaultNotificationsConfig();
+  if (raw.notifications && typeof raw.notifications === 'object') {
+    try {
+      notifications = normalizeNotificationsConfig(raw.notifications);
+    } catch {
+      notifications = defaultNotificationsConfig();
+    }
+  }
   const merged = {
     ...base,
     ...raw,
     publicBaseUrl,
+    notifications,
     defaults: { ...base.defaults, ...(raw.defaults || {}) },
     nodes: mergedNodes,
   };
@@ -428,6 +439,7 @@ export function sanitizeConfigForClient(cfg) {
     port: cfg.port,
     tailscaleIp: cfg.tailscaleIp,
     publicBaseUrl: typeof cfg.publicBaseUrl === 'string' ? cfg.publicBaseUrl : '',
+    notifications: sanitizeNotificationsForClient(cfg.notifications),
     defaults: cfg.defaults,
     nodes: cfg.nodes,
   };

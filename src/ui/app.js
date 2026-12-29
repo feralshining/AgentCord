@@ -1929,6 +1929,7 @@ function applyIdentityUi() {
   const adminOnlyIds = [
     'btn-rail-new',
     'btn-rail-remote',
+    'btn-rail-notify',
     'btn-open-remote',
     'btn-new-channel',
     'btn-import-codex',
@@ -6868,6 +6869,73 @@ function bindEvents() {
   });
   $('btn-rail-remote').addEventListener('click', openRemoteModal);
   $('btn-open-remote').addEventListener('click', openRemoteModal);
+
+  function readNotifyFormPayload() {
+    const tokenVal = ($('notify-token')?.value || '').trim();
+    const payload = {
+      enabled: Boolean($('notify-enabled')?.checked),
+      provider: $('notify-provider')?.value || 'ntfy',
+      url: ($('notify-url')?.value || '').trim(),
+      events: {
+        handoff: Boolean($('notify-ev-handoff')?.checked),
+        done: Boolean($('notify-ev-done')?.checked),
+        error: Boolean($('notify-ev-error')?.checked),
+        reply: Boolean($('notify-ev-reply')?.checked),
+      },
+    };
+    if (tokenVal) payload.token = tokenVal;
+    return payload;
+  }
+
+  function openNotifyModal() {
+    const n = state.config?.notifications || {};
+    if ($('notify-enabled')) $('notify-enabled').checked = Boolean(n.enabled);
+    if ($('notify-provider')) $('notify-provider').value = n.provider || 'ntfy';
+    if ($('notify-url')) $('notify-url').value = n.url || '';
+    if ($('notify-token')) {
+      $('notify-token').value = '';
+      $('notify-token').placeholder = n.hasToken ? '토큰 저장됨 (변경할 때만 입력)' : '공개 ntfy.sh 랜덤 토픽이면 비워두세요';
+    }
+    const ev = n.events || {};
+    if ($('notify-ev-handoff')) $('notify-ev-handoff').checked = ev.handoff !== false;
+    if ($('notify-ev-done')) $('notify-ev-done').checked = ev.done !== false;
+    if ($('notify-ev-error')) $('notify-ev-error').checked = ev.error !== false;
+    if ($('notify-ev-reply')) $('notify-ev-reply').checked = Boolean(ev.reply);
+    openModal('modal-notifications');
+  }
+
+  $('btn-rail-notify')?.addEventListener('click', openNotifyModal);
+  $('btn-notify-gen-topic')?.addEventListener('click', () => {
+    const rand = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
+    if ($('notify-provider')) $('notify-provider').value = 'ntfy';
+    if ($('notify-url')) $('notify-url').value = `https://ntfy.sh/agentcord-${rand}`;
+    if ($('notify-enabled')) $('notify-enabled').checked = true;
+    toast(`랜덤 토픽 생성됨: agentcord-${rand}`);
+  });
+  $('btn-notify-test')?.addEventListener('click', async () => {
+    const payload = readNotifyFormPayload();
+    if (!payload.url) {
+      toast('먼저 ntfy 토픽 또는 URL을 입력해 주세요.', true);
+      return;
+    }
+    try {
+      await api('/api/notifications/test', { method: 'POST', body: { notifications: payload } });
+      toast('테스트 알림을 보냈습니다! 기기를 확인해 보세요.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  $('notify-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/config', { method: 'PATCH', body: { notifications: readNotifyFormPayload() } });
+      if (res?.config) state.config = { ...(state.config || {}), ...res.config };
+      closeModals();
+      toast('푸시 알림 설정을 저장했습니다.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
 
   $('hub-config-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();

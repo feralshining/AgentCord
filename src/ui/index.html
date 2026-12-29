@@ -27,6 +27,11 @@
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18"/></svg>
           </span>
         </button>
+        <button id="btn-rail-notify" class="rail-item rail-action" title="모바일 푸시 알림 (ntfy · Webhook)">
+          <span class="rail-icon" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          </span>
+        </button>
       </nav>
 
       <!-- 2. Left Channel Sidebar -->
@@ -792,6 +797,54 @@
         <div class="modal-foot">
           <button type="button" class="btn btn-ghost" data-close-modal>취소</button>
           <button type="submit" class="btn btn-primary">채널 생성</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Modal: Push Notifications (ntfy / Webhook) -->
+    <dialog id="modal-notifications" class="modal-card hidden" aria-labelledby="notify-title">
+      <div class="modal-head">
+        <h3 id="notify-title">모바일 푸시 알림 (ntfy · Webhook)</h3>
+        <button type="button" class="icon-btn modal-close" data-close-modal>&times;</button>
+      </div>
+      <form id="notify-form" class="modal-body">
+        <label class="codex-import-check">
+          <input type="checkbox" id="notify-enabled" />
+          <span><strong>푸시 알림 활성화</strong> (iPhone · Android 잠금화면 즉시 알림)</span>
+        </label>
+        <label class="field">
+          <span>알림 방식</span>
+          <select id="notify-provider">
+            <option value="ntfy">ntfy (무료 iOS/Android 앱 추천)</option>
+            <option value="webhook">Discord · Slack · 범용 Webhook</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>ntfy 토픽 또는 전체 URL</span>
+          <div style="display:flex;gap:6px;">
+            <input id="notify-url" type="text" placeholder="예: my-secret-topic 또는 https://ntfy.sh/my-secret-topic" style="flex:1;" />
+            <button type="button" id="btn-notify-gen-topic" class="btn btn-secondary btn-sm">랜덤 토픽</button>
+          </div>
+          <small style="opacity:.75;font-size:12px;">iPhone <code>ntfy</code> 앱에서 위 토픽 이름을 그대로 구독하면 바로 푸시가 옵니다.</small>
+        </label>
+        <label class="field">
+          <span>Bearer 토큰 (선택 · 자체 호스팅/비공개 토픽용)</span>
+          <input id="notify-token" type="password" placeholder="공개 ntfy.sh 랜덤 토픽이면 비워두세요" autocomplete="off" />
+        </label>
+        <div class="field">
+          <span>알림 받을 이벤트</span>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px;">
+            <label class="codex-import-check"><input type="checkbox" id="notify-ev-handoff" checked /><span>HANDOFF 확인 요청</span></label>
+            <label class="codex-import-check"><input type="checkbox" id="notify-ev-done" checked /><span>자율 실행 완료 / 마감</span></label>
+            <label class="codex-import-check"><input type="checkbox" id="notify-ev-error" checked /><span>턴 오류 발생</span></label>
+            <label class="codex-import-check"><input type="checkbox" id="notify-ev-reply" /><span>일반 응답 완료마다</span></label>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" id="btn-notify-test" class="btn btn-secondary">테스트 알림 보내기</button>
+          <div style="flex:1;"></div>
+          <button type="button" class="btn btn-ghost" data-close-modal>닫기</button>
+          <button type="submit" class="btn btn-primary">저장</button>
         </div>
       </form>
     </dialog>

@@ -1188,6 +1188,18 @@ export function createHubServer({
         return sendJson(res, 200, { config: updated });
       }
 
+      if (method === 'POST' && pathname === '/api/notifications/test') {
+        if (!assertAdmin(auth, res)) return;
+        const body = await readJsonBody(req).catch(() => ({}));
+        const override = body && typeof body.notifications === 'object' ? body.notifications : null;
+        try {
+          const result = await engine.sendTestNotification(override);
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return sendJson(res, 400, { error: err?.message || 'Notification test failed' });
+        }
+      }
+
       if (method === 'GET' && pathname === '/api/remote-setup') {
         if (!assertAdmin(auth, res)) return;
         const hubHost = config.tailscaleIp || '127.0.0.1';
